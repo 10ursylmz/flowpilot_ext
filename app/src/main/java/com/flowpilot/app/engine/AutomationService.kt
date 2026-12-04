@@ -40,6 +40,7 @@ class AutomationService : Service() {
 
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val lifecycleLock = Mutex()
+    @Volatile
     private var engine: AutomationEngine? = null
 
     override fun onCreate() {
@@ -61,7 +62,9 @@ class AutomationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val isScheduleWakeup = intent?.action == ACTION_SCHEDULE_WAKEUP
         if (!startForegroundCompat()) {
+            if (isScheduleWakeup) ScheduleAlarmScheduler.releaseWakeLock()
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -70,16 +73,22 @@ class AutomationService : Service() {
             try {
                 lifecycleLock.withLock {
                     if (!AutomationRepository(applicationContext).isEngineEnabled.first()) {
+                        ScheduleAlarmScheduler.cancel(applicationContext)
+                        if (isScheduleWakeup) ScheduleAlarmScheduler.releaseWakeLock()
                         engine?.stop()
                         stopSelfResult(startId)
                         return@withLock
                     }
-                    ensureEngineRunning()
+                    ensureEngineRunning(wakeupFromAlarm = isScheduleWakeup)
+                    if (isScheduleWakeup) {
+                        engine?.requestImmediateScheduleCheck()
+                    }
                     com.flowpilot.app.widget.FlowPilotWidgetProvider.updateAllWidgets(this@AutomationService)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (isScheduleWakeup) ScheduleAlarmScheduler.releaseWakeLock()
                 engine?.stop()
                 reportStartupFailure(this@AutomationService)
                 Log.e("AutomationService", "Engine reconciliation failed (${e.javaClass.simpleName})")
@@ -113,7 +122,7 @@ class AutomationService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun ensureEngineRunning() {
+    private fun ensureEngineRunning(wakeupFromAlarm: Boolean = false) {
         val current = engine ?: AutomationEngine(
             this,
             onRunningChanged = { running ->
@@ -125,6 +134,9 @@ class AutomationService : Service() {
             },
             onFailure = { if (activeService === this) reportStartupFailure(this) },
         ).also { engine = it }
+        if (wakeupFromAlarm && !current.running) {
+            current.markColdStartScheduleWakeup()
+        }
         current.start()
     }
 
@@ -224,6 +236,31 @@ class AutomationService : Service() {
 
         suspend fun reconcileEnabled(context: Context) = control(context) { isEngineEnabled.first() }
 
+        internal const val ACTION_SCHEDULE_WAKEUP = "com.flowpilot.app.action.SCHEDULE_WAKEUP"
+
+        internal fun dispatchScheduleWakeup(context: Context): Boolean {
+            val service = activeService
+            val activeEngine = service?.engine
+            if (service != null && activeEngine != null && activeEngine.running) {
+                activeEngine.requestImmediateScheduleCheck()
+                return true
+            }
+            return try {
+                val intent = Intent(context, AutomationService::class.java).apply {
+                    action = ACTION_SCHEDULE_WAKEUP
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            } catch (_: Throwable) {
+                Log.e("AutomationService", "Failed to start AutomationService for schedule wakeup")
+                false
+            }
+        }
+
         /** Authorizes a just-drained transient event batch against current persisted engine state. */
         internal suspend fun authorizeEventExecution(context: Context): EventExecutionAuthorization.Token? = controlMutex.withLock {
             eventExecutionAuthorization.authorize(
@@ -284,6 +321,8 @@ class AutomationService : Service() {
                     if (enabled) start(context) else {
                         eventExecutionAuthorization.invalidate()
                         clearTransientEventState()
+                        ScheduleAlarmScheduler.cancel(context.applicationContext)
+                        ScheduleAlarmScheduler.releaseWakeLock()
                         stop(context)
                         clearFailure(context)
                         com.flowpilot.app.widget.FlowPilotWidgetProvider.updateAllWidgets(context)
