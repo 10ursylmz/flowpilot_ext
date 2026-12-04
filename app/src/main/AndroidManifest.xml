@@ -92,6 +92,10 @@
     <!-- Battery optimization exemption so the engine isn't killed. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Exact alarm & brief wake lock so TIME_SCHEDULE rules fire while CPU is in Doze. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- Modify system settings (WRITE_SETTINGS) for system settings toggles like Auto-rotate. -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
@@ -203,6 +207,19 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="com.flowpilot.app.ACTION_GEOFENCE_TRANSITION" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Exact wake-up receiver for TIME_SCHEDULE automations during Doze. -->
+        <receiver
+            android:name=".engine.ScheduleAlarmReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.flowpilot.app.ACTION_SCHEDULE_ALARM" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
 
