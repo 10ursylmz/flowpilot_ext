@@ -413,6 +413,7 @@ class AutomationEngine(
                 } finally {
                     val engineDisabled = readEngineDisabledForTeardown { repository.isEngineEnabled.first() }
                     stopTrackers(teardownGeofences = engineDisabled)
+                    if (engineDisabled) ScheduleAlarmScheduler.cancel(appContext)
                     onRunningChanged(false)
                 }
             }
@@ -431,6 +432,9 @@ class AutomationEngine(
         // Policy stays responsive while action execution suspends (including long action delays).
         launch {
             repository.automations.collectLatest { rules ->
+                // Keep an AlarmManager alarm armed for the next TIME_SCHEDULE occurrence so schedules
+                // fire while the screen is off and the CPU sleeps.
+                ScheduleAlarmScheduler.reschedule(appContext, rules)
                 while (isActive) {
                     val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
                     val liveState = LiveSystemState(isScreenOn = pm?.isInteractive)
