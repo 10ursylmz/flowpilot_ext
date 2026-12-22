@@ -12,7 +12,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.flowpilot.app.BuildConfig
 import com.flowpilot.app.R
+import com.flowpilot.app.actions.JsonCommandParser
 import com.flowpilot.app.actions.ShizukuShell
+import com.flowpilot.app.data.backup.ImportStrategy
 import com.flowpilot.app.ui.util.labelRes
 import com.flowpilot.app.data.AutomationRepository
 import com.flowpilot.app.update.AppVersion
@@ -27,6 +29,8 @@ import com.flowpilot.app.engine.AutomationService
 import com.flowpilot.app.engine.GeofenceDiagnostic
 import com.flowpilot.app.permission.CapabilityManager
 import com.flowpilot.app.permission.CapabilityStatus
+import com.flowpilot.app.permission.PermissionKind
+import com.flowpilot.app.permission.requiredPermissions
 import com.flowpilot.app.permission.ShizukuState
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,6 +61,37 @@ enum class UpdateCheckStatus {
     FAILED,
 }
 
+sealed class JsonRuleImportOutcome {
+    data class Success(val rule: Automation) : JsonRuleImportOutcome()
+    data class Failure(val reason: Reason) : JsonRuleImportOutcome()
+
+    enum class Reason {
+        INVALID_JSON,
+        INPUT_TOO_LARGE,
+        INVALID_SCHEMA,
+        UNSUPPORTED_VERSION,
+        UNSUPPORTED_ACTION,
+        NOT_CREATE_RULE,
+        INVALID_PARAMETERS,
+        MAX_RULES_REACHED,
+        UNKNOWN,
+    }
+}
+
+internal fun parseCreateRuleJsonForImport(rawJson: String): Pair<Automation?, JsonRuleImportOutcome.Reason?> =
+    when (val parsed = JsonCommandParser.parse(rawJson.trim())) {
+        is JsonCommandParser.Result.CreateRule -> parsed.rule.copy(enabled = false) to null
+        is JsonCommandParser.Result.Success -> null to JsonRuleImportOutcome.Reason.NOT_CREATE_RULE
+        is JsonCommandParser.Result.Error -> null to when (parsed.reason) {
+            JsonCommandParser.ErrorReason.INVALID_JSON -> JsonRuleImportOutcome.Reason.INVALID_JSON
+            JsonCommandParser.ErrorReason.INPUT_TOO_LARGE -> JsonRuleImportOutcome.Reason.INPUT_TOO_LARGE
+            JsonCommandParser.ErrorReason.INVALID_SCHEMA -> JsonRuleImportOutcome.Reason.INVALID_SCHEMA
+            JsonCommandParser.ErrorReason.UNSUPPORTED_VERSION -> JsonRuleImportOutcome.Reason.UNSUPPORTED_VERSION
+            JsonCommandParser.ErrorReason.UNSUPPORTED_ACTION -> JsonRuleImportOutcome.Reason.UNSUPPORTED_ACTION
+            JsonCommandParser.ErrorReason.INVALID_PARAMETERS -> JsonRuleImportOutcome.Reason.INVALID_PARAMETERS
+        }
+    }
+
 internal suspend fun duplicateRuleResult(duplicate: suspend () -> Automation?): Result<Automation> =
     try {
         Result.success(duplicate() ?: error("Source rule no longer exists"))
@@ -73,6 +108,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val manualRunner = ManualRuleRunner(app, repository)
 
     val automations = MutableStateFlow<List<AutomationUI>>(emptyList())
+    val pendingFlows = repository.pendingFlows.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    fun cancelPendingFlow(id: String) { launchRulesWrite { repository.cancelPendingFlow(id) } }
+
     val executionHistory: StateFlow<List<ExecutionHistoryEntry>> = repository.executionHistory
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val hasUsageAccess = MutableStateFlow(false)
@@ -302,12 +340,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun remapRules(rules: List<Automation>) {
         automations.value = rules.sortedByDescending { it.createdAt }
             .map { rule ->
-                val actionStatuses = rule.effectiveActions.map { capabilities.statusFor(it) }
+                val actionStatuses = (rule.effectiveActions + rule.flow?.elseActions.orEmpty()).map { capabilities.statusFor(it) }
+                val allConditions = (rule.conditionTree?.flattenConditions() ?: rule.conditions) + rule.flow?.branch?.flattenConditions().orEmpty()
                 val listenerStatus = capabilities.notificationListenerStatus()
 
                 // Check trigger/condition prerequisites for Wi-Fi, Bluetooth, NFC, notifications, media, and phone calls
                 val hasWifiTriggerOrCond = rule.hasTrigger(com.flowpilot.app.data.model.TriggerEvent.WIFI_CONNECTED, com.flowpilot.app.data.model.TriggerEvent.WIFI_DISCONNECTED) ||
-                    rule.conditions.any { it.type == com.flowpilot.app.data.model.ConditionType.WIFI_CONNECTED || it.type == com.flowpilot.app.data.model.ConditionType.WIFI_DISCONNECTED }
+                    allConditions.any { it.type == com.flowpilot.app.data.model.ConditionType.WIFI_CONNECTED || it.type == com.flowpilot.app.data.model.ConditionType.WIFI_DISCONNECTED }
 
                 val hasNotificationListenerTrigger = rule.hasTrigger(
                     com.flowpilot.app.data.model.TriggerEvent.NOTIFICATION_RECEIVED,
@@ -316,24 +355,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     com.flowpilot.app.data.model.TriggerEvent.MEDIA_TRACK_CHANGED,
                 )
                 val hasBluetoothTrigger = rule.hasTrigger(com.flowpilot.app.data.model.TriggerEvent.BLUETOOTH_CONNECTED, com.flowpilot.app.data.model.TriggerEvent.BLUETOOTH_DISCONNECTED) ||
-                    (rule.conditionTree?.flattenConditions() ?: rule.conditions).any { it.type == com.flowpilot.app.data.model.ConditionType.BLUETOOTH_DEVICE_CONNECTED }
+                    allConditions.any { it.type == com.flowpilot.app.data.model.ConditionType.BLUETOOTH_DEVICE_CONNECTED || it.type == com.flowpilot.app.data.model.ConditionType.BLUETOOTH_DEVICE_DISCONNECTED }
                 val hasNfcTagTrigger = rule.hasTrigger(com.flowpilot.app.data.model.TriggerEvent.NFC_TAG_SCANNED)
                 val hasCallTrigger = rule.hasTrigger(com.flowpilot.app.data.model.TriggerEvent.CALL_RINGING, com.flowpilot.app.data.model.TriggerEvent.CALL_ANSWERED, com.flowpilot.app.data.model.TriggerEvent.CALL_OUTGOING, com.flowpilot.app.data.model.TriggerEvent.CALL_ENDED)
                 val hasFlipTrigger = rule.hasTrigger(com.flowpilot.app.data.model.TriggerEvent.DEVICE_FLIPPED_DOWN, com.flowpilot.app.data.model.TriggerEvent.DEVICE_FLIPPED_UP)
 
+                val required = requiredPermissions(rule)
                 val triggerStatus = when {
                     hasWifiTriggerOrCond && !capabilities.hasWifiPermissions() -> CapabilityStatus.PERMISSION_REQUIRED
                     hasBluetoothTrigger && !capabilities.hasBluetoothAdapter() -> CapabilityStatus.UNSUPPORTED
                     hasBluetoothTrigger && !capabilities.hasBluetoothConnectPermission() -> CapabilityStatus.PERMISSION_REQUIRED
-                    hasNotificationListenerTrigger && listenerStatus != CapabilityStatus.AVAILABLE -> listenerStatus
+                    (hasNotificationListenerTrigger || PermissionKind.NOTIFICATION_LISTENER in required) && listenerStatus != CapabilityStatus.AVAILABLE -> listenerStatus
                     hasNfcTagTrigger && !capabilities.hasNfcHardware() -> CapabilityStatus.UNSUPPORTED
                     hasNfcTagTrigger && !capabilities.isNfcEnabled() -> CapabilityStatus.PERMISSION_REQUIRED
-                    hasCallTrigger && !capabilities.hasReadPhoneStatePermission() -> CapabilityStatus.PERMISSION_REQUIRED
+                    (hasCallTrigger || PermissionKind.PHONE_STATE in required) && !capabilities.hasReadPhoneStatePermission() -> CapabilityStatus.PERMISSION_REQUIRED
                     hasFlipTrigger && !capabilities.hasFlipSensors() -> CapabilityStatus.UNSUPPORTED
                     else -> CapabilityStatus.AVAILABLE
                 }
 
-                val allStatuses = actionStatuses + triggerStatus
+                // Access the checks above do not cover: usage (app triggers/conditions), incoming SMS, geofence location.
+                val missingAccess =
+                    (PermissionKind.USAGE in required && !capabilities.hasUsageAccess()) ||
+                        (PermissionKind.RECEIVE_SMS in required && !capabilities.hasReceiveSmsPermission()) ||
+                        (PermissionKind.BACKGROUND_LOCATION in required &&
+                            !(capabilities.hasBackgroundLocation() && capabilities.isLocationServiceEnabled()))
+                val accessStatus =
+                    if (missingAccess) CapabilityStatus.PERMISSION_REQUIRED else CapabilityStatus.AVAILABLE
+
+                val allStatuses = actionStatuses + triggerStatus + accessStatus
 
                 val aggregate = when {
                     allStatuses.any { it == CapabilityStatus.UNSUPPORTED } -> CapabilityStatus.UNSUPPORTED
@@ -415,6 +464,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         actions: List<com.flowpilot.app.data.model.ActionType>,
         actionDelays: List<Int> = emptyList(),
         cooldownMinutes: Int = 0,
+        flow: com.flowpilot.app.data.model.RuleFlow? = null,
+        label: String = "",
         flipScreenOffDetection: Boolean = false,
         scheduledMinute: Int = 0,
         scheduledDays: Set<Int> = emptySet(),
@@ -446,6 +497,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         soundUri: String = "",
         soundName: String = "",
         soundDurationMs: Int = 3_000,
+        soundStopOnUnlock: Boolean = false,
         launchPackage: String = "",
         launchAppName: String = "",
         url: String = "",
@@ -503,6 +555,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 actions = actions,
                 actionDelays = actionDelays,
                 cooldownMinutes = cooldownMinutes,
+                flow = flow,
+                label = label,
                 flipScreenOffDetection = flipScreenOffDetection,
                 scheduledMinute = scheduledMinute,
                 scheduledDays = scheduledDays,
@@ -534,6 +588,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 soundUri = soundUri,
                 soundName = soundName,
                 soundDurationMs = soundDurationMs,
+                soundStopOnUnlock = soundStopOnUnlock,
                 launchPackage = launchPackage,
                 launchAppName = launchAppName,
                 url = url,
@@ -642,6 +697,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { AutomationService.setEnabled(app, false) }
     }
 
+    // Retained across configuration changes. Never store a password in saved instance state.
+    internal data class BackupDocument(val name: String, val content: String, val count: Int)
+    internal var pendingDocument: BackupDocument? = null
+
+    internal suspend fun createDocument(password: String?, rules: List<Automation>? = null): BackupDocument? =
+        withContext(Dispatchers.IO) {
+            val targets = rules ?: repository.automations.first()
+            if (targets.isEmpty()) return@withContext null
+            val manager = com.flowpilot.app.data.backup.BackupManager
+            val data = if (password == null) exportBackup(targets) else exportEncryptedBackup(targets, password)
+            require(data.toByteArray().size <= manager.MAX_DOCUMENT_BYTES)
+            BackupDocument(
+                if (password == null) manager.generateBackupFileName() else manager.generateEncryptedBackupFileName(),
+                data, targets.size,
+            )
+        }
+
     fun exportBackup(rules: List<Automation>? = null): String {
         val targets = rules ?: automations.value.map { it.rule }
         return com.flowpilot.app.data.backup.BackupManager.exportToString(targets)
@@ -662,6 +734,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun decryptEncryptedBackup(content: String, password: String): Result<List<Automation>> {
         return com.flowpilot.app.data.backup.BackupManager.parseEncryptedImport(content, password)
+    }
+
+    fun importRuleFromJson(
+        rawJson: String,
+        onResult: (JsonRuleImportOutcome) -> Unit,
+    ) {
+        val (rule, reason) = parseCreateRuleJsonForImport(rawJson)
+        if (rule == null) {
+            onResult(JsonRuleImportOutcome.Failure(reason ?: JsonRuleImportOutcome.Reason.UNKNOWN))
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val result = repository.importAutomations(listOf(rule), ImportStrategy.MERGE)
+                val savedRule = result.importedRules.firstOrNull() ?: rule
+                refreshPermissions()
+                onResult(JsonRuleImportOutcome.Success(savedRule))
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: IllegalArgumentException) {
+                val failureReason = if (error.message?.contains("Too many automations") == true) {
+                    JsonRuleImportOutcome.Reason.MAX_RULES_REACHED
+                } else {
+                    JsonRuleImportOutcome.Reason.INVALID_PARAMETERS
+                }
+                onResult(JsonRuleImportOutcome.Failure(failureReason))
+            } catch (_: Exception) {
+                onResult(JsonRuleImportOutcome.Failure(JsonRuleImportOutcome.Reason.UNKNOWN))
+            }
+        }
     }
 
     fun importAutomations(
@@ -719,6 +821,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/json"
                 putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = android.content.ClipData.newRawUri(fileName, uri)
                 putExtra(Intent.EXTRA_SUBJECT, app.getString(R.string.backup_share_rule_subject, rule.name))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -731,33 +834,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun shareBackup(rules: List<Automation>? = null, password: String? = null) {
-        try {
-            val targets = rules ?: automations.value.map { it.rule }
-            val content = if (password != null) {
-                exportEncryptedBackup(targets, password)
-            } else {
-                exportBackup(targets)
-            }
-            val fileName = if (password != null) {
-                com.flowpilot.app.data.backup.BackupManager.generateEncryptedBackupFileName()
-            } else {
-                com.flowpilot.app.data.backup.BackupManager.generateBackupFileName()
-            }
-            val uri = com.flowpilot.app.data.backup.BackupManager.prepareShareFile(app, fileName, content)
+    internal suspend fun backupChooser(document: BackupDocument): Intent = withContext(Dispatchers.IO) {
+        val uri = com.flowpilot.app.data.backup.BackupManager.prepareShareFile(app, document.name, document.content)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "application/json"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, app.getString(R.string.backup_share_all_subject, document.count))
+            clipData = android.content.ClipData.newRawUri(document.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        Intent.createChooser(send, app.getString(R.string.settings_backup_title))
+    }
 
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/json"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, app.getString(R.string.backup_share_all_subject, targets.size))
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun shareBackup(rules: List<Automation>? = null, password: String? = null) {
+        viewModelScope.launch {
+            try {
+                val document = createDocument(password, rules) ?: return@launch
+                app.startActivity(backupChooser(document).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                android.widget.Toast.makeText(app, R.string.backup_share_failed, android.widget.Toast.LENGTH_LONG).show()
             }
-            val chooser = Intent.createChooser(intent, app.getString(R.string.settings_backup_title)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            app.startActivity(chooser)
-        } catch (e: Exception) {
-            android.util.Log.e("AppViewModel", "Unable to share backup")
         }
     }
 

@@ -17,6 +17,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -93,9 +94,10 @@ fun actionIcon(action: ActionType): ImageVector = when (action) {
     ActionType.SPEAK_TEXT -> Icons.Default.RecordVoiceOver
     ActionType.OPEN_DIALER, ActionType.DIAL_NUMBER, ActionType.CALL_NUMBER -> Icons.Default.Phone
     ActionType.BLUETOOTH_ON, ActionType.BLUETOOTH_OFF -> Icons.Default.Bluetooth
-    ActionType.WIFI_ON, ActionType.WIFI_OFF -> Icons.Default.Wifi
-    ActionType.HOTSPOT_ON -> Icons.Default.Wifi
-    ActionType.HOTSPOT_OFF -> Icons.Default.WifiOff
+    ActionType.WIFI_ON -> Icons.Default.SignalWifi4Bar
+    ActionType.WIFI_OFF -> Icons.Default.SignalWifiOff
+    ActionType.HOTSPOT_ON -> Icons.Default.WifiTethering
+    ActionType.HOTSPOT_OFF -> Icons.Default.WifiTetheringOff
     ActionType.MOBILE_DATA_ON, ActionType.MOBILE_DATA_OFF -> Icons.Default.SignalCellularAlt
     ActionType.AIRPLANE_MODE_ON, ActionType.AIRPLANE_MODE_OFF -> Icons.Default.AirplanemodeActive
     ActionType.TORCH_ON, ActionType.TORCH_OFF, ActionType.TORCH_TOGGLE -> Icons.Default.FlashlightOn
@@ -108,6 +110,11 @@ fun actionIcon(action: ActionType): ImageVector = when (action) {
     ActionType.SET_SCREEN_BRIGHTNESS -> Icons.Default.BrightnessMedium
     ActionType.AUTO_BRIGHTNESS_ON, ActionType.AUTO_BRIGHTNESS_OFF -> Icons.Default.BrightnessAuto
     ActionType.LOCK_SCREEN -> Icons.Default.Lock
+    ActionType.SCREEN_TIMEOUT_15S, ActionType.SCREEN_TIMEOUT_30S, ActionType.SCREEN_TIMEOUT_1M,
+    ActionType.SCREEN_TIMEOUT_5M, ActionType.SCREEN_TIMEOUT_10M -> Icons.Default.Timer
+    ActionType.TAKE_SCREENSHOT -> Icons.Default.Screenshot
+    ActionType.SET_VARIABLE -> Icons.Default.Tune
+    ActionType.SET_RULE_ENABLED -> Icons.Default.Hub
     ActionType.FORCE_STOP_APP -> Icons.Default.Cancel
     ActionType.LOCATION_ON, ActionType.LOCATION_OFF -> Icons.Default.LocationOn
     ActionType.SEND_SMS -> Icons.AutoMirrored.Filled.Send
@@ -144,6 +151,8 @@ fun ActionCardItem(
     sourceSoundDurationMs: Int? = null,
     onSoundPresetChange: (SoundPreset) -> Unit = {},
     onSoundDurationChange: (Int) -> Unit = {},
+    soundStopOnUnlock: Boolean = false,
+    onSoundStopOnUnlockChange: (Boolean) -> Unit = {},
     onPreviewSound: () -> Unit = {},
     onStopPreviewSound: () -> Unit = {},
     onChooseCustomSound: () -> Unit = {},
@@ -246,7 +255,12 @@ fun ActionCardItem(
     onMoveUp: (() -> Unit)? = null,
     onMoveDown: (() -> Unit)? = null,
 ) {
+    val delayKeyboard = LocalSoftwareKeyboardController.current
     var showDelaySlider by remember { mutableStateOf(delaySeconds > 0) }
+    var delayInput by remember { mutableStateOf(delaySeconds.toString()) }
+    LaunchedEffect(delaySeconds) {
+        if (delayInput.toIntOrNull() != delaySeconds) delayInput = delaySeconds.toString()
+    }
     var showReorderMenu by remember { mutableStateOf(false) }
     var confirmRemoveAction by remember { mutableStateOf(false) }
 
@@ -303,7 +317,9 @@ fun ActionCardItem(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .clickable(onClick = onChangeAction),
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onChangeAction)
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                 ) {
                     Text(
                         action.localizedLabel(),
@@ -376,7 +392,8 @@ fun ActionCardItem(
             ) {
                 Surface(
                     onClick = { showDelaySlider = !showDelaySlider },
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
                     color = if (delaySeconds > 0) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
                     Row(
@@ -396,6 +413,12 @@ fun ActionCardItem(
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
@@ -409,20 +432,49 @@ fun ActionCardItem(
                     animationSpec = tween(durationMillis = 200, easing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f))
                 ) + fadeOut(animationSpec = tween(100)),
             ) {
+                Column {
+                Text(stringResource(R.string.flow_delay_explanation), style = MaterialTheme.typography.bodySmall)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(top = 8.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text("${delaySeconds}s", style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(32.dp))
-                    Slider(
-                        value = delaySeconds.toFloat(),
-                        onValueChange = { onDelayChange(it.toInt().coerceIn(0, 300)) },
-                        valueRange = 0f..300f,
-                        steps = 0,
-                        modifier = Modifier.weight(1f),
-                    )
+                    listOf(0, 1, 2, 3, 5, 10, 15, 30, 60, 120, 300).forEach { sec ->
+                        FilterChip(
+                            selected = delaySeconds == sec,
+                            onClick = { delayInput = sec.toString(); onDelayChange(sec) },
+                            label = { Text(if (sec == 0) stringResource(R.string.action_no_delay) else if (sec >= 60) "${sec / 60}m" else "${sec}s") },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = delayInput,
+                    onValueChange = { input ->
+                        if (input.length <= 3 && input.all(Char::isDigit)) {
+                            delayInput = input
+                            input.toIntOrNull()?.takeIf { it in 0..300 }?.let(onDelayChange)
+                        }
+                    },
+                    label = { Text(stringResource(R.string.action_delay_custom)) },
+                    supportingText = {
+                        if (delayInput.toIntOrNull()?.let { it in 0..300 } != true) Text(stringResource(R.string.action_delay_invalid))
+                    },
+                    isError = delayInput.toIntOrNull()?.let { it in 0..300 } != true,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        if (delayInput.toIntOrNull()?.let { it in 0..300 } != true) delayInput = delaySeconds.toString()
+                        delayKeyboard?.hide()
+                    }),
+                    trailingIcon = {
+                        IconButton(onClick = { delayInput = "0"; onDelayChange(0) }) {
+                            Icon(Icons.Default.Clear, contentDescription = stringResource(R.string.action_delay_clear))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 }
             }
 
@@ -548,6 +600,14 @@ fun ActionCardItem(
                             steps = 59,
                             modifier = Modifier.weight(1f),
                         )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .toggleable(value = soundStopOnUnlock, role = Role.Switch, onValueChange = onSoundStopOnUnlockChange),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(R.string.action_sound_stop_on_unlock), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        Switch(checked = soundStopOnUnlock, onCheckedChange = null)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),

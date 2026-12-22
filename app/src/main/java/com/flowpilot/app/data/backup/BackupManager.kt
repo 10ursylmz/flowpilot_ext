@@ -6,6 +6,8 @@ import androidx.core.content.FileProvider
 import com.flowpilot.app.BuildConfig
 import com.flowpilot.app.data.model.Automation
 import com.flowpilot.app.data.model.TriggerDefinition
+import com.flowpilot.app.data.model.ConditionNode
+import com.flowpilot.app.data.model.ConditionType
 import com.flowpilot.app.data.model.normalizeTriggerStorage
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -73,6 +75,16 @@ object BackupManager {
 
     const val MAX_DOCUMENT_BYTES = ImportValidator.MAX_DOCUMENT_BYTES
 
+    internal fun writeDocument(stream: java.io.OutputStream?, content: String) {
+        val output = stream ?: throw java.io.IOException("Document provider returned no stream")
+        output.use {
+            val data = content.toByteArray(Charsets.UTF_8)
+            require(data.size in 1..MAX_DOCUMENT_BYTES)
+            it.write(data)
+            it.flush()
+        }
+    }
+
     fun readImportDocument(stream: InputStream): String {
         val output = java.io.ByteArrayOutputStream()
         val buffer = ByteArray(8192)
@@ -128,10 +140,16 @@ object BackupManager {
 
     /** Marker that keeps imports valid (non-blank) but is not a dialable number or a usable sender match. */
     internal const val REDACTED_PLACEHOLDER = "[REDACTED]"
-    private val templateOnlyValue = Regex("""^\$\{[A-Za-z0-9_.]+}$""")
+    // Android ICU rejects an unmatched closing brace at object initialization.
+    private val templateOnlyValue = Regex("""^\$\{[A-Za-z0-9_.]+\}$""")
 
     private fun redactPhoneValue(value: String): String =
         if (value.isBlank() || templateOnlyValue.matches(value.trim())) value else REDACTED_PLACEHOLDER
+
+    private fun sanitizeBranch(node: ConditionNode): ConditionNode = when (node) {
+        is ConditionNode.Leaf -> node.copy(condition = if (node.condition.type == ConditionType.VARIABLE_EQUALS && node.condition.variableValue.isNotBlank()) node.condition.copy(variableValue = REDACTED_PLACEHOLDER) else node.condition)
+        is ConditionNode.Group -> node.copy(children = node.children.map(::sanitizeBranch))
+    }
 
     /** Removes webhook/JSON secrets, calendar account identity and phone numbers from a plain export. */
     internal fun sanitizeForPlainExport(rule: Automation): Automation = rule.copy(
@@ -145,6 +163,7 @@ object BackupManager {
         phoneNumber = redactPhoneValue(rule.phoneNumber),
         smsRecipient = redactPhoneValue(rule.smsRecipient),
         smsSenderFilter = redactPhoneValue(rule.smsSenderFilter),
+        flow = rule.flow?.let { flow -> flow.copy(branch = flow.branch?.let { sanitizeBranch(it) as ConditionNode.Group }) },
         triggerDefinitions = rule.triggerDefinitions?.let { defs ->
             defs.copy(items = defs.items.map { trigger ->
                 if (trigger is TriggerDefinition.Sms) {
@@ -182,7 +201,11 @@ object BackupManager {
         return try {
             val factory = SecretKeyFactory.getInstance(PBKDF2_ALGORITHM)
             val keyBytes = factory.generateSecret(spec).encoded
-            SecretKeySpec(keyBytes, "AES")
+            try {
+                SecretKeySpec(keyBytes, "AES")
+            } finally {
+                keyBytes.fill(0)
+            }
         } finally {
             spec.clearPassword()
         }

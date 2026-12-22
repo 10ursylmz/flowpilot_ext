@@ -82,58 +82,65 @@ fun SettingsScreen(
     var decryptError by remember { mutableStateOf<String?>(null) }
     var missingTtsCount by remember { mutableIntStateOf(0) }
     var pendingExportType by remember { mutableStateOf<PendingExportType?>(null) }
-    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
-
+    var busy by remember { mutableStateOf(false) }
+    fun notice(id: Int) = Toast.makeText(context, id, Toast.LENGTH_LONG).show()
+    val shareLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
     val exportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
+        ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
-        val exportPassword = pendingExportPassword
-        pendingExportPassword = null
+        val document = vm.pendingDocument
+        vm.pendingDocument = null
         uri ?: return@rememberLauncherForActivityResult
-        scope.launch(Dispatchers.IO) {
+        if (document == null) {
+            notice(R.string.backup_export_failed)
+            return@rememberLauncherForActivityResult
+        }
+        busy = true
+        scope.launch {
             try {
-                val content = if (exportPassword != null) {
-                    vm.exportEncryptedBackup(password = exportPassword)
-                } else {
-                    vm.exportBackup()
+                withContext(Dispatchers.IO) {
+                    val resolver = context.contentResolver
+                    val output = try {
+                        resolver.openOutputStream(uri, "wt")
+                    } catch (_: java.io.FileNotFoundException) {
+                        resolver.openOutputStream(uri, "w")
+                    }
+                    BackupManager.writeDocument(output, document.content)
                 }
-                context.contentResolver.openOutputStream(uri)?.use { os ->
-                    os.write(content.toByteArray(Charsets.UTF_8))
-                }
-                withContext(Dispatchers.Main) {
-                    val count = vm.automations.value.size
-                    Toast.makeText(context, context.getString(R.string.backup_export_success, count), Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, context.getString(R.string.backup_export_failed), Toast.LENGTH_LONG).show()
-                }
+                Toast.makeText(context, context.getString(R.string.backup_export_success, document.count), Toast.LENGTH_SHORT).show()
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                notice(R.string.backup_export_failed)
+            } finally {
+                busy = false
             }
         }
     }
 
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
+    fun readBackup(uri: Uri?) {
+        if (uri == null) return
+        busy = true
         scope.launch(Dispatchers.IO) {
             try {
                 val content = context.contentResolver.openInputStream(uri)?.use { stream ->
                     BackupManager.readImportDocument(stream)
-                } ?: ""
+                } ?: throw java.io.IOException()
+                val trimmed = content.removePrefix("\uFEFF").trim()
+                val encrypted = BackupManager.isEncryptedBackup(trimmed)
+                val parsed = if (encrypted) null else BackupManager.parseImport(trimmed)
                 withContext(Dispatchers.Main) {
-                    val trimmed = content.trim()
                     if (trimmed.isEmpty()) {
                         Toast.makeText(context, context.getString(R.string.backup_import_empty), Toast.LENGTH_SHORT).show()
                         return@withContext
                     }
-                    if (BackupManager.isEncryptedBackup(trimmed)) {
+                    if (encrypted) {
                         pendingImportContent = trimmed
                         pendingImportIsEncrypted = true
                         decryptError = null
                         showPasswordDialog = true
                     } else {
-                        val parseResult = BackupManager.parseImport(trimmed)
+                        val parseResult = requireNotNull(parsed)
                         if (parseResult.isSuccess) {
                             val rules = parseResult.getOrNull() ?: emptyList()
                             if (rules.isNotEmpty()) {
@@ -149,13 +156,18 @@ fun SettingsScreen(
                         }
                     }
                 }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, context.getString(R.string.backup_import_failed), Toast.LENGTH_LONG).show()
-                }
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main) { notice(R.string.backup_import_failed) }
+            } finally {
+                withContext(Dispatchers.Main) { busy = false }
             }
         }
     }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), ::readBackup)
+    val legacyImport = rememberLauncherForActivityResult(ActivityResultContracts.GetContent(), ::readBackup)
+
 
     val currentLanguageLabel = when (appLanguage.lowercase()) {
         "tr" -> stringResource(R.string.settings_language_tr)
@@ -178,7 +190,14 @@ fun SettingsScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.settings_title), fontWeight = FontWeight.Bold) },
+                title = {
+                    Text(
+                        stringResource(R.string.settings_title),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
             )
         },
@@ -283,6 +302,7 @@ fun SettingsScreen(
                 }
             }
 
+            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             // Backup, Restore & Sharing Card
             Spacer(Modifier.height(20.dp))
             Text(
@@ -304,7 +324,7 @@ fun SettingsScreen(
                     icon = Icons.Default.FileDownload,
                     checked = null,
                 ) {
-                    pendingExportType = PendingExportType.EXPORT_FILE
+                    if (!busy) pendingExportType = PendingExportType.EXPORT_FILE
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerHigh)
                 SettingRow(
@@ -312,7 +332,11 @@ fun SettingsScreen(
                     icon = Icons.Default.FileUpload,
                     checked = null,
                 ) {
-                    importLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                    if (!busy) try {
+                        importLauncher.launch(arrayOf("*/*"))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        try { legacyImport.launch("*/*") } catch (_: Exception) { notice(R.string.backup_picker_missing) }
+                    } catch (_: Exception) { notice(R.string.backup_picker_missing) }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerHigh)
                 SettingRow(
@@ -320,7 +344,7 @@ fun SettingsScreen(
                     icon = Icons.Default.Share,
                     checked = null,
                 ) {
-                    pendingExportType = PendingExportType.SHARE_ALL
+                    if (!busy) pendingExportType = PendingExportType.SHARE_ALL
                 }
             }
         }
@@ -331,18 +355,25 @@ fun SettingsScreen(
             onDismiss = { pendingExportType = null },
             onConfirmWithPassword = { password ->
                 pendingExportType = null
-                when (exportType) {
-                    PendingExportType.EXPORT_FILE -> {
-                        pendingExportPassword = password
-                        val fileName = if (password != null) {
-                            BackupManager.generateEncryptedBackupFileName()
-                        } else {
-                            BackupManager.generateBackupFileName()
+                busy = true
+                scope.launch {
+                    try {
+                        val document = vm.createDocument(password)
+                        when {
+                            document == null -> notice(R.string.backup_no_rules)
+                            exportType == PendingExportType.EXPORT_FILE -> {
+                                vm.pendingDocument = document
+                                exportLauncher.launch(document.name)
+                            }
+                            else -> shareLauncher.launch(vm.backupChooser(document))
                         }
-                        exportLauncher.launch(fileName)
-                    }
-                    PendingExportType.SHARE_ALL -> {
-                        vm.shareBackup(password = password)
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        vm.pendingDocument = null
+                        notice(if (exportType == PendingExportType.SHARE_ALL) R.string.backup_share_failed else R.string.backup_export_failed)
+                    } finally {
+                        busy = false
                     }
                 }
             },
@@ -359,7 +390,12 @@ fun SettingsScreen(
             },
             onDecrypt = { password ->
                 val content = pendingImportContent ?: return@DecryptBackupDialog
-                val decryptResult = vm.decryptEncryptedBackup(content, password)
+                if (busy) return@DecryptBackupDialog
+                busy = true
+                scope.launch {
+                val decryptResult = withContext(Dispatchers.Default) { vm.decryptEncryptedBackup(content, password) }
+                busy = false
+                if (!showPasswordDialog || pendingImportContent != content) return@launch
                 if (decryptResult.isSuccess) {
                     val rules = decryptResult.getOrNull() ?: emptyList()
                     if (rules.isNotEmpty()) {
@@ -371,8 +407,8 @@ fun SettingsScreen(
                         decryptError = context.getString(R.string.backup_import_empty)
                     }
                 } else {
-                    decryptError = decryptResult.exceptionOrNull()?.message
-                        ?: context.getString(R.string.backup_decrypt_failed)
+                    decryptError = context.getString(R.string.backup_decrypt_failed)
+                }
                 }
             },
         )
@@ -748,22 +784,22 @@ private fun AboutDialog(onDismiss: () -> Unit) {
                     .verticalScroll(scrollState),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(4.dp))
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.size(64.dp),
+                    modifier = Modifier.size(56.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Default.AutoAwesome,
+                            imageVector = Icons.Default.Hub,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(36.dp),
+                            modifier = Modifier.size(30.dp),
                         )
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(10.dp))
                 Text(
                     text = stringResource(R.string.app_name),
                     style = MaterialTheme.typography.headlineSmall,
@@ -807,66 +843,79 @@ private fun AboutDialog(onDismiss: () -> Unit) {
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 8.dp),
                 )
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(12.dp))
 
                 AboutHighlightCard(
                     icon = Icons.Default.Security,
                     title = stringResource(R.string.about_feat_offline_title),
                     desc = stringResource(R.string.about_feat_offline_desc),
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 AboutHighlightCard(
                     icon = Icons.Default.ElectricBolt,
                     title = stringResource(R.string.about_feat_battery_title),
                     desc = stringResource(R.string.about_feat_battery_desc),
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 AboutHighlightCard(
                     icon = Icons.Default.AdminPanelSettings,
                     title = stringResource(R.string.about_feat_shizuku_title),
                     desc = stringResource(R.string.about_feat_shizuku_desc),
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
                 AboutHighlightCard(
                     icon = Icons.Default.Widgets,
                     title = stringResource(R.string.about_feat_extensible_title),
                     desc = stringResource(R.string.about_feat_extensible_desc),
                 )
 
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(12.dp))
 
-                OutlinedButton(
-                    onClick = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/emi-ran/flowpilot"))
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        try {
-                            context.startActivity(intent)
-                        } catch (_: Exception) {}
-                    },
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Default.Code, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.about_btn_github))
-                }
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/emi-ran/flowpilot"))
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            try {
+                                context.startActivity(intent)
+                            } catch (_: Exception) {}
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Default.Code, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            stringResource(R.string.about_btn_github),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    }
 
-                Spacer(Modifier.height(8.dp))
-
-                OutlinedButton(
-                    onClick = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/emi-ran/flowpilot/issues"))
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        try {
-                            context.startActivity(intent)
-                        } catch (_: Exception) {}
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Icon(Icons.Default.BugReport, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.about_btn_issues))
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/emi-ran/flowpilot/issues"))
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            try {
+                                context.startActivity(intent)
+                            } catch (_: Exception) {}
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.Default.BugReport, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            stringResource(R.string.about_btn_issues),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         },
@@ -890,16 +939,16 @@ private fun AboutHighlightCard(icon: ImageVector, title: String, desc: String) {
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(10.dp),
             verticalAlignment = Alignment.Top,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp).padding(top = 2.dp),
+                modifier = Modifier.size(20.dp),
             )
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(10.dp))
             Column {
                 Text(
                     text = title,

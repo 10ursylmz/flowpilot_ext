@@ -1,6 +1,7 @@
 package com.flowpilot.app.engine
 
 import com.flowpilot.app.data.model.Automation
+import com.flowpilot.app.data.model.ChargerTypeCondition
 import com.flowpilot.app.data.model.ConditionCombinator
 import com.flowpilot.app.data.model.ConditionNode
 import com.flowpilot.app.data.model.ConditionType
@@ -29,6 +30,27 @@ data class LiveSystemState(
     val ringerMode: RingerModeCondition? = null,
     /** Airplane mode active; null when not read. */
     val isAirplaneModeOn: Boolean? = null,
+    /** Mobile data enabled; null when not read. */
+    val isMobileDataOn: Boolean? = null,
+    /** Wi-Fi radio enabled; null when not read. */
+    val isWifiEnabled: Boolean? = null,
+    /** Location services enabled; null when not read. */
+    val isLocationOn: Boolean? = null,
+    /** BatteryManager plug source (0 = unplugged); null when not read. */
+    val chargerPlugged: Int? = null,
+    /** Battery temperature in degrees Celsius; null when not read. */
+    val batteryTemperatureC: Float? = null,
+    /** Persistent rule variables; null when not read. */
+    val variables: Map<String, String>? = null,
+    /** Package currently in the foreground (needs Usage Access); null when unknown. */
+    val foregroundPackage: String? = null,
+    val locked: Boolean? = null,
+    val lux: Float? = null,
+    val orientation: FlipOrientation? = null,
+    val phoneState: Int? = null,
+    val playback: Boolean? = null,
+    val settings: Map<String, SettingReading> = emptyMap(),
+    val recentFix: Lazy<Pair<Double, Double>?>? = null,
 )
 
 /** A foreground-app transition event fed into the engine. */
@@ -49,6 +71,41 @@ data class EvaluationResult(
  * Pure rule-matching + condition evaluation + dedup logic. Unit-testable.
  */
 object RuleEvaluator {
+
+    /** Null means at least one required reading is unavailable; never take ELSE on unknown. */
+    fun evaluateFlowBranch(node: ConditionNode, state: LiveSystemState): Boolean? {
+        fun known(c: RuleCondition): Boolean = when (c.type) {
+            ConditionType.TIME_BETWEEN, ConditionType.DAYS_OF_WEEK -> true
+            ConditionType.BATTERY_BELOW, ConditionType.BATTERY_ABOVE -> state.batteryPercent != null
+            ConditionType.CHARGER_CONNECTED, ConditionType.CHARGER_DISCONNECTED -> state.isChargerConnected != null
+            ConditionType.SCREEN_ON, ConditionType.SCREEN_OFF -> state.isScreenOn != null
+            ConditionType.WIFI_CONNECTED, ConditionType.WIFI_DISCONNECTED -> state.connectedWifiSsid != null
+            ConditionType.BLUETOOTH_DEVICE_CONNECTED, ConditionType.BLUETOOTH_DEVICE_DISCONNECTED -> state.connectedBluetoothAddresses != null
+            ConditionType.HEADSET_CONNECTED, ConditionType.HEADSET_DISCONNECTED -> state.isHeadsetConnected != null
+            ConditionType.DND_ON, ConditionType.DND_OFF -> state.isDndOn != null
+            ConditionType.RINGER_MODE -> state.ringerMode != null
+            ConditionType.AIRPLANE_MODE_ON, ConditionType.AIRPLANE_MODE_OFF -> state.isAirplaneModeOn != null
+            ConditionType.MOBILE_DATA_ON, ConditionType.MOBILE_DATA_OFF -> state.isMobileDataOn != null
+            ConditionType.WIFI_ENABLED, ConditionType.WIFI_DISABLED -> state.isWifiEnabled != null
+            ConditionType.LOCATION_ON, ConditionType.LOCATION_OFF -> state.isLocationOn != null
+            ConditionType.CHARGER_TYPE -> state.chargerPlugged != null
+            ConditionType.BATTERY_TEMPERATURE_ABOVE -> state.batteryTemperatureC != null
+            ConditionType.VARIABLE_EQUALS -> state.variables != null
+            ConditionType.APP_IN_FOREGROUND, ConditionType.APP_NOT_IN_FOREGROUND -> !state.foregroundPackage.isNullOrBlank()
+            ConditionType.DEVICE_LOCKED, ConditionType.DEVICE_UNLOCKED -> state.locked != null
+            ConditionType.LIGHT_BELOW, ConditionType.LIGHT_ABOVE -> state.lux != null
+            ConditionType.FACE_UP, ConditionType.FACE_DOWN -> state.orientation != null
+            ConditionType.CALL_RINGING, ConditionType.CALL_ACTIVE, ConditionType.CALL_IDLE -> state.phoneState != null
+            ConditionType.MEDIA_PLAYING, ConditionType.MEDIA_PAUSED -> state.playback != null
+            ConditionType.INSIDE_AREA, ConditionType.OUTSIDE_AREA -> state.recentFix?.value != null
+            else -> state.matchesDeviceSetting(c.type, c.stateValue) != null
+        }
+        fun available(n: ConditionNode): Boolean = when (n) {
+            is ConditionNode.Leaf -> known(n.condition)
+            is ConditionNode.Group -> n.children.all(::available)
+        }
+        return if (available(node)) matchesNode(node, state, System.currentTimeMillis(), java.time.ZoneId.systemDefault()) else null
+    }
 
     /**
      * Checks if all configured conditions on a rule match the live state (AND semantics).
@@ -121,10 +178,73 @@ object RuleEvaluator {
                 TriggerTargetMatcher.bluetoothTargetsMatch(condition.bluetoothDeviceAddress, it)
             }
         }
+        ConditionType.BLUETOOTH_DEVICE_DISCONNECTED -> state.connectedBluetoothAddresses?.let { connected ->
+            if (condition.bluetoothDeviceAddress.isBlank()) connected.isEmpty()
+            else connected.none { TriggerTargetMatcher.bluetoothTargetsMatch(condition.bluetoothDeviceAddress, it) }
+        } == true
+        ConditionType.HEADSET_DISCONNECTED -> state.isHeadsetConnected == false
+        ConditionType.DND_OFF -> state.isDndOn == false
+        ConditionType.HOTSPOT_ON,
+        ConditionType.HOTSPOT_OFF,
+        ConditionType.BLUETOOTH_ON,
+        ConditionType.BLUETOOTH_OFF,
+        ConditionType.NFC_ON,
+        ConditionType.NFC_OFF,
+        ConditionType.BATTERY_SAVER_ON,
+        ConditionType.BATTERY_SAVER_OFF,
+        ConditionType.DARK_THEME_ON,
+        ConditionType.DARK_THEME_OFF,
+        ConditionType.AUTO_ROTATE_ON,
+        ConditionType.AUTO_ROTATE_OFF,
+        ConditionType.AUTO_BRIGHTNESS_ON,
+        ConditionType.AUTO_BRIGHTNESS_OFF,
+        ConditionType.TORCH_ON,
+        ConditionType.TORCH_OFF,
+        ConditionType.MEDIA_VOLUME,
+        ConditionType.NOTIFICATION_VOLUME,
+        ConditionType.ALARM_VOLUME,
+        ConditionType.SCREEN_BRIGHTNESS,
+        ConditionType.SCREEN_TIMEOUT -> state.matchesDeviceSetting(condition.type, condition.stateValue) == true
+        ConditionType.WIFI_DISABLED -> state.isWifiEnabled == false
+        ConditionType.MOBILE_DATA_OFF -> state.isMobileDataOn == false
+        ConditionType.AIRPLANE_MODE_OFF -> state.isAirplaneModeOn == false
+        ConditionType.LOCATION_OFF -> state.isLocationOn == false
+        ConditionType.APP_NOT_IN_FOREGROUND -> condition.appPackage.isNotBlank() &&
+            !state.foregroundPackage.isNullOrBlank() && state.foregroundPackage != condition.appPackage
+        ConditionType.DEVICE_LOCKED -> state.locked == true
+        ConditionType.DEVICE_UNLOCKED -> state.locked == false
+        ConditionType.LIGHT_BELOW -> state.lux != null && state.lux < condition.lightLux
+        ConditionType.LIGHT_ABOVE -> state.lux != null && state.lux > condition.lightLux
+        ConditionType.FACE_UP -> state.orientation == FlipOrientation.FACE_UP
+        ConditionType.FACE_DOWN -> state.orientation == FlipOrientation.FACE_DOWN
+        ConditionType.CALL_RINGING -> state.phoneState == android.telephony.TelephonyManager.CALL_STATE_RINGING
+        ConditionType.CALL_ACTIVE -> state.phoneState == android.telephony.TelephonyManager.CALL_STATE_OFFHOOK
+        ConditionType.CALL_IDLE -> state.phoneState == android.telephony.TelephonyManager.CALL_STATE_IDLE
+        ConditionType.MEDIA_PLAYING -> state.playback == true
+        ConditionType.MEDIA_PAUSED -> state.playback == false
+        ConditionType.INSIDE_AREA, ConditionType.OUTSIDE_AREA -> state.recentFix?.value?.let { fix ->
+            val distance = FloatArray(1)
+            android.location.Location.distanceBetween(fix.first, fix.second, condition.areaLatitude, condition.areaLongitude, distance)
+            (distance[0] <= condition.areaRadius) == (condition.type == ConditionType.INSIDE_AREA)
+        } == true
         ConditionType.HEADSET_CONNECTED -> state.isHeadsetConnected == true
         ConditionType.DND_ON -> state.isDndOn == true
         ConditionType.RINGER_MODE -> state.ringerMode != null && state.ringerMode == condition.ringerMode
         ConditionType.AIRPLANE_MODE_ON -> state.isAirplaneModeOn == true
+        ConditionType.MOBILE_DATA_ON -> state.isMobileDataOn == true
+        ConditionType.WIFI_ENABLED -> state.isWifiEnabled == true
+        ConditionType.LOCATION_ON -> state.isLocationOn == true
+        ConditionType.CHARGER_TYPE -> state.chargerPlugged?.let { plugged ->
+            when (condition.chargerType) {
+                ChargerTypeCondition.AC -> plugged and 1 != 0
+                ChargerTypeCondition.USB -> plugged and 2 != 0
+                ChargerTypeCondition.WIRELESS -> plugged and 4 != 0
+            }
+        } == true
+        ConditionType.APP_IN_FOREGROUND -> condition.appPackage.isNotBlank() && state.foregroundPackage == condition.appPackage
+        ConditionType.VARIABLE_EQUALS -> state.variables?.get(condition.variableName) == condition.variableValue
+        ConditionType.BATTERY_TEMPERATURE_ABOVE ->
+            state.batteryTemperatureC != null && state.batteryTemperatureC >= condition.temperatureC
         ConditionType.TIME_BETWEEN -> {
             val zdt = java.time.Instant.ofEpochMilli(nowMs).atZone(zoneId)
             val currentMinute = zdt.hour * 60 + zdt.minute
@@ -203,6 +323,16 @@ object RuleEvaluator {
             it.triggerEvent == state.triggerEvent &&
             !it.isCoolingDown(nowMs) &&
             matchesRuleConditions(it, liveState, nowMs)
+    }
+
+    fun evaluateWifiRadio(
+        rules: List<Automation>, enabled: Boolean, state: LiveSystemState,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<Automation> {
+        val trigger = if (enabled) TriggerEvent.WIFI_ENABLED else TriggerEvent.WIFI_DISABLED
+        return rules.matchingTriggerViews {
+            it.enabled && it.triggerEvent == trigger && !it.isCoolingDown(nowMs) && matchesRuleConditions(it, state, nowMs)
+        }
     }
 
     fun evaluateDnd(

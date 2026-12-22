@@ -45,7 +45,12 @@ internal object ImportValidator {
             !uri.host.isNullOrBlank() && uri.userInfo == null
     } catch (_: Exception) { false }
 
+    private fun validateLabel(label: String) {
+        require(label.length <= com.flowpilot.app.data.model.Automation.MAX_LABEL_LENGTH) { "Invalid label" }
+    }
+
     private fun validateCondition(condition: RuleCondition) {
+        require(com.flowpilot.app.data.model.validStateTarget(condition.type.name, condition.stateValue))
         when (condition.type) {
             com.flowpilot.app.data.model.ConditionType.BATTERY_BELOW,
             com.flowpilot.app.data.model.ConditionType.BATTERY_ABOVE ->
@@ -54,9 +59,21 @@ internal object ImportValidator {
                 require(condition.startMinute in 0..1439 && condition.endMinute in 0..1439) { "Invalid time condition" }
             com.flowpilot.app.data.model.ConditionType.DAYS_OF_WEEK ->
                 require(condition.days.all { it in 1..7 }) { "Invalid days condition" }
+            com.flowpilot.app.data.model.ConditionType.INSIDE_AREA, com.flowpilot.app.data.model.ConditionType.OUTSIDE_AREA ->
+                require(com.flowpilot.app.engine.isValidGeofenceConfig(condition.areaLatitude, condition.areaLongitude, condition.areaRadius))
+            com.flowpilot.app.data.model.ConditionType.LIGHT_ABOVE, com.flowpilot.app.data.model.ConditionType.LIGHT_BELOW ->
+                require(condition.lightLux in 0..1_000_000)
+            com.flowpilot.app.data.model.ConditionType.BLUETOOTH_DEVICE_DISCONNECTED,
             com.flowpilot.app.data.model.ConditionType.BLUETOOTH_DEVICE_CONNECTED ->
                 require(condition.bluetoothDeviceAddress.isEmpty() || bluetoothAddress.matches(condition.bluetoothDeviceAddress)) {
                     "Invalid Bluetooth condition"
+                }
+            com.flowpilot.app.data.model.ConditionType.APP_NOT_IN_FOREGROUND,
+            com.flowpilot.app.data.model.ConditionType.APP_IN_FOREGROUND ->
+                require(condition.appPackage.length <= 255 && condition.appName.length <= 200) { "Invalid app condition" }
+            com.flowpilot.app.data.model.ConditionType.VARIABLE_EQUALS ->
+                require(com.flowpilot.app.actions.VariableStore.isValidName(condition.variableName) && condition.variableValue.length <= com.flowpilot.app.actions.VariableStore.MAX_VALUE_LENGTH) {
+                    "Invalid variable condition"
                 }
             else -> Unit
         }
@@ -149,6 +166,19 @@ internal object ImportValidator {
         }
         rules.forEach { r ->
             checkStrings(json.encodeToJsonElement(Automation.serializer(), r))
+            r.flow?.let { flow ->
+                require(flow.waitMinutes in 0..1440 && flow.holdMinutes.size <= TriggerDefinitions.MAX_TRIGGERS && flow.holdMinutes.all { it in 0..1440 }) { "Invalid flow duration" }
+                require(flow.elseActions.size <= MAX_ITEMS) { "Too many flow actions" }
+                require(flow.branch != null || flow.elseActions.isEmpty()) { "Else requires a branch" }
+                flow.branch?.let { require(it.children.isNotEmpty()) { "Empty branch" }; validateConditionTree(it) }
+                val triggers = r.normalizedTriggers()
+                flow.holdMinutes.forEachIndexed { index, minutes ->
+                    if (minutes > 0) require(triggers.getOrNull(index)?.event in setOf(TriggerEvent.HOTSPOT_ON, TriggerEvent.HOTSPOT_OFF, TriggerEvent.TORCH_ON, TriggerEvent.TORCH_OFF)) { "Unsupported hold trigger" }
+                }
+                if (flow.elseActions.isNotEmpty()) {
+                    validate(listOf(r.copy(flow = null, actions = flow.elseActions, actionDelays = emptyList())), validateTtsFields)
+                }
+            }
             if (validateTtsFields) {
                 validateTts(r)
                 validateDismissNotification(r)
@@ -158,7 +188,7 @@ internal object ImportValidator {
                 require(definitions.version == 1) { "Unsupported trigger version" }
                 require(definitions.items.size in 1..TriggerDefinitions.MAX_TRIGGERS) { "Invalid trigger count" }
                 // Validate each isolated payload using exactly the legacy trigger contracts.
-                listOf(r).triggerViews().forEach { validate(listOf(it), validateTtsFields = false) }
+                listOf(r).triggerViews().forEach { validate(listOf(it.copy(flow = null)), validateTtsFields = false) }
                 return@forEach
             }
             require(r.actions.size <= MAX_ITEMS && r.actionDelays.size <= MAX_ITEMS && r.conditions.size <= MAX_ITEMS) { "Too many rule items" }
@@ -176,6 +206,7 @@ internal object ImportValidator {
                 TriggerEvent.GEOFENCE_ENTER, TriggerEvent.GEOFENCE_EXIT -> require(r.geofenceLatitude.isFinite() && r.geofenceLatitude in -90.0..90.0 && r.geofenceLongitude.isFinite() && r.geofenceLongitude in -180.0..180.0 && r.geofenceRadiusMeters in 50..1000) { "Invalid location range" }
                 else -> Unit
             }
+            validateLabel(r.label)
             r.conditions.forEach { condition -> validateCondition(condition) }
             r.conditionTree?.let { validateConditionTree(it) }
             val actions = r.effectiveActions

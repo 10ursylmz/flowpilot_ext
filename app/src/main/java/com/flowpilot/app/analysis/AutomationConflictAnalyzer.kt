@@ -86,6 +86,11 @@ object AutomationConflictAnalyzer {
         ActionType.TORCH_OFF -> "torch" to "off"
         ActionType.LOCATION_ON -> "location" to "on"
         ActionType.LOCATION_OFF -> "location" to "off"
+        ActionType.SCREEN_TIMEOUT_15S -> "screen-timeout" to "15s"
+        ActionType.SCREEN_TIMEOUT_30S -> "screen-timeout" to "30s"
+        ActionType.SCREEN_TIMEOUT_1M -> "screen-timeout" to "1m"
+        ActionType.SCREEN_TIMEOUT_5M -> "screen-timeout" to "5m"
+        ActionType.SCREEN_TIMEOUT_10M -> "screen-timeout" to "10m"
         else -> null
     }
 
@@ -120,6 +125,7 @@ object AutomationConflictAnalyzer {
         TriggerEvent.APP_OPENED, TriggerEvent.APP_CLOSED -> rule.appPackage
         TriggerEvent.BATTERY_BELOW, TriggerEvent.BATTERY_ABOVE -> rule.batteryLevel
         TriggerEvent.LIGHT_BELOW, TriggerEvent.LIGHT_ABOVE -> rule.lightLux
+        TriggerEvent.MEDIA_VOLUME, TriggerEvent.NOTIFICATION_VOLUME, TriggerEvent.ALARM_VOLUME, TriggerEvent.SCREEN_BRIGHTNESS, TriggerEvent.SCREEN_TIMEOUT -> rule.stateValue
         TriggerEvent.SMS_RECEIVED -> listOf(rule.smsSenderFilter, rule.smsMatchMode.name, rule.smsKeyword)
         TriggerEvent.GEOFENCE_ENTER, TriggerEvent.GEOFENCE_EXIT -> listOf(rule.geofenceLatitude, rule.geofenceLongitude, rule.geofenceRadiusMeters)
         else -> Unit

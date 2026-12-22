@@ -47,9 +47,16 @@ enum class Page { HOME, SETTINGS, CREATE, PERMISSIONS, HISTORY, DETAIL }
 
 @Composable
 fun FlowPilotRoot(vm: AppViewModel = viewModel()) {
-    var page by remember { mutableStateOf(Page.HOME) }
+    // Restore the picker host after rotation without restoring a half-built editor.
+    var page by androidx.compose.runtime.saveable.rememberSaveable(
+        stateSaver = androidx.compose.runtime.saveable.Saver<Page, Boolean>(
+            save = { it == Page.SETTINGS },
+            restore = { if (it) Page.SETTINGS else Page.HOME },
+        )
+    ) { mutableStateOf(Page.HOME) }
     var permissionsReturnPage by remember { mutableStateOf(Page.HOME) }
     var selectedRule by remember { mutableStateOf<Automation?>(null) }
+    var permissionsRule by remember { mutableStateOf<Automation?>(null) }
     var inspectedRule by remember { mutableStateOf<Automation?>(null) }
     var inspectReturnPage by remember { mutableStateOf(Page.HOME) }
     var initialPreset by remember { mutableStateOf<com.flowpilot.app.data.model.AutomationPreset?>(null) }
@@ -98,12 +105,13 @@ fun FlowPilotRoot(vm: AppViewModel = viewModel()) {
                             page = Page.CREATE
                         },
                         settings = { page = Page.SETTINGS },
-                        permissions = { permissionsReturnPage = Page.HOME; page = Page.PERMISSIONS },
+                        permissions = { permissionsRule = it; permissionsReturnPage = Page.HOME; page = Page.PERMISSIONS },
                         bottomBar = { BottomBar(Page.HOME) { page = it } },
                     )
                     Page.SETTINGS -> SettingsScreen(
                         vm = vm,
                         permissions = {
+                            permissionsRule = null
                             permissionsReturnPage = Page.SETTINGS
                             page = Page.PERMISSIONS
                         },
@@ -113,6 +121,11 @@ fun FlowPilotRoot(vm: AppViewModel = viewModel()) {
                     Page.CREATE -> CreateScreen(
                         vm = vm,
                         initialPreset = initialPreset,
+                        importedRule = { rule ->
+                            initialPreset = null
+                            selectedRule = rule
+                            page = Page.DETAIL
+                        },
                         inspectRule = { rule ->
                             inspectedRule = rule
                             inspectReturnPage = Page.CREATE
@@ -123,7 +136,7 @@ fun FlowPilotRoot(vm: AppViewModel = viewModel()) {
                         initialPreset = null
                         page = Page.HOME
                     }
-                    Page.PERMISSIONS -> PermissionsScreen(vm) { page = permissionsReturnPage }
+                    Page.PERMISSIONS -> PermissionsScreen(vm, permissionsRule) { page = permissionsReturnPage }
                     Page.HISTORY -> HistoryScreen(
                         vm = vm,
                         back = { page = Page.SETTINGS },

@@ -1,11 +1,14 @@
 package com.flowpilot.app.actions
 
 import com.flowpilot.app.data.model.ActionType
+import com.flowpilot.app.data.model.Automation
 import com.flowpilot.app.data.model.NotificationDismissScope
 import com.flowpilot.app.data.model.SoundPreset
 import com.flowpilot.app.data.model.VibrationPattern
 import java.net.URI
+import java.util.Locale
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /** Parses one bounded command without retaining input in failure results. */
@@ -18,11 +21,17 @@ object JsonCommandParser {
 
     sealed class Result {
         data class Success(val action: ActionType, val parameters: ActionParameters, val id: String?, val token: String? = null) : Result()
+        /** A `CREATE_RULE` command carrying a complete rule in the same schema as a backup export. */
+        data class CreateRule(val rule: Automation, val id: String?, val token: String?) : Result()
         data class Error(val reason: ErrorReason) : Result()
     }
 
+    const val CREATE_RULE = "CREATE_RULE"
+    private val ruleJson = Json { encodeDefaults = true }
+
     fun parse(input: String): Result {
         if (input.length > MAX_INPUT_LENGTH) return Result.Error(ErrorReason.INPUT_TOO_LARGE)
+        parseCreateRule(input)?.let { return it }
         val root = try { Reader(input.trim()).read() } catch (_: InvalidJson) {
             return Result.Error(ErrorReason.INVALID_JSON)
         }
@@ -68,6 +77,33 @@ object JsonCommandParser {
         return Result.Success(action, parameters, id, token)
     }
 
+    /** Returns null when the input is not a CREATE_RULE command, so the normal parser handles it. */
+    private fun parseCreateRule(input: String): Result? {
+        val root = try { Json.parseToJsonElement(input.trim()) as? JsonObject } catch (_: Exception) { null } ?: return null
+        if ((root["action"] as? JsonPrimitive)?.takeIf { it.isString }?.content != CREATE_RULE) return null
+        fun bad(reason: ErrorReason) = Result.Error(reason)
+        if (root.keys.any { it !in setOf("version", "id", "action", "params", "token") }) return bad(ErrorReason.INVALID_SCHEMA)
+        val version = (root["version"] as? JsonPrimitive)?.takeIf { !it.isString }?.content
+            ?: return bad(ErrorReason.INVALID_SCHEMA)
+        if (version != "1") return bad(ErrorReason.UNSUPPORTED_VERSION)
+        val id = (root["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (root.containsKey("id") && (id == null || id.isBlank() || id.length > MAX_ID_LENGTH)) return bad(ErrorReason.INVALID_SCHEMA)
+        val token = (root["token"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (root.containsKey("token") && (token == null || token.length > JsonCommandToken.MAX_LENGTH)) return bad(ErrorReason.INVALID_SCHEMA)
+        val params = root["params"] as? JsonObject ?: return bad(ErrorReason.INVALID_SCHEMA)
+        if (params.keys != setOf("rule")) return bad(ErrorReason.INVALID_PARAMETERS)
+        val ruleElement = params["rule"] as? JsonObject ?: return bad(ErrorReason.INVALID_PARAMETERS)
+        val rule = try {
+            // Stored identity and runtime state are never taken from the command.
+            val cleaned = JsonObject(ruleElement - setOf("id", "createdAt", "lastTriggeredAt", "enabled", "executionRevision", "executionLeaseToken", "executionLeaseExpiresAt"))
+            val withDefaults = JsonObject(cleaned + mapOf("id" to JsonPrimitive("pending"), "createdAt" to JsonPrimitive(0)))
+            ruleJson.decodeFromJsonElement(Automation.serializer(), withDefaults)
+        } catch (_: Exception) {
+            return bad(ErrorReason.INVALID_PARAMETERS)
+        }
+        return Result.CreateRule(rule, id, token)
+    }
+
     private fun calendar(params: Map<String, Value>): ActionParameters? {
         val required = setOf("title", "accountName", "accountType", "calendarName", "startMillis", "endMillis")
         val allowed = required + setOf("description", "location", "repeat", "reminderMinutes")
@@ -106,14 +142,24 @@ object JsonCommandParser {
                 ActionParameters(vibrationPattern = pattern, vibrationDurationMs = duration, vibrationAmplitude = amplitude)
             }
             ActionType.PLAY_SOUND -> {
-                if (!fields(emptySet(), setOf("preset", "uri", "durationMs"))) return null
+                if (!fields(emptySet(), setOf("preset", "uri", "durationMs", "stopOnUnlock"))) return null
                 val preset = text("preset", "NOTIFICATION")?.let { name -> SoundPreset.entries.firstOrNull { it.name == name } } ?: return null
                 val uri = text("uri") ?: return null
                 if (preset == SoundPreset.CUSTOM) {
                     val parsed = try { URI(uri) } catch (_: Exception) { return null }
                     if (parsed.scheme !in setOf("content", "android.resource") || parsed.authority.isNullOrBlank()) return null
                 } else if (p.containsKey("uri")) return null
-                ActionParameters(soundPreset = preset, soundUri = uri, soundDurationMs = number("durationMs", 3000, 1000..60000) ?: return null)
+                val stopOnUnlock = if (p.containsKey("stopOnUnlock")) {
+                    (p["stopOnUnlock"] as? Value.Bool)?.value ?: return null
+                } else {
+                    false
+                }
+                ActionParameters(
+                    soundPreset = preset,
+                    soundUri = uri,
+                    soundDurationMs = number("durationMs", 3000, 1000..60000) ?: return null,
+                    soundStopOnUnlock = stopOnUnlock,
+                )
             }
             ActionType.SET_MEDIA_VOLUME, ActionType.SET_NOTIFICATION_VOLUME, ActionType.SET_ALARM_VOLUME, ActionType.SET_SCREEN_BRIGHTNESS -> {
                 if (!fields(setOf("percent"))) return null
@@ -124,6 +170,18 @@ object JsonCommandParser {
                     ActionType.SET_ALARM_VOLUME -> ActionParameters(alarmVolumePercent = percent)
                     else -> ActionParameters(screenBrightnessPercent = percent)
                 }
+            }
+            ActionType.SET_VARIABLE -> {
+                if (!fields(setOf("name", "value"), setOf("revertAfterMinutes"))) return null
+                val name = p.string("name")?.takeIf { VariableStore.isValidName(it) } ?: return null
+                val value = p.string("value")?.takeIf { it.length <= VariableStore.MAX_VALUE_LENGTH } ?: return null
+                ActionParameters(variableName = name, variableValue = value, revertAfterMinutes = number("revertAfterMinutes", 0, 0..1440) ?: return null)
+            }
+            ActionType.SET_RULE_ENABLED -> {
+                if (!fields(setOf("ruleName", "enabled"), setOf("revertAfterMinutes"))) return null
+                val ruleName = p.string("ruleName")?.takeIf { it.isNotBlank() && it.length <= 200 } ?: return null
+                val enabled = (p["enabled"] as? Value.Bool)?.value ?: return null
+                ActionParameters(targetRuleName = ruleName, targetRuleEnabled = enabled, revertAfterMinutes = number("revertAfterMinutes", 0, 0..1440) ?: return null)
             }
             ActionType.DISMISS_NOTIFICATION -> {
                 if (!fields(emptySet(), setOf("scope"))) return null
@@ -163,7 +221,7 @@ object JsonCommandParser {
                 if (!fields(setOf("url"))) return null
                 val url = p.string("url")?.takeUnless { it.isBlank() } ?: return null
                 val uri = try { URI(url.trim()) } catch (_: Exception) { return null }
-                if (uri.scheme !in setOf("http", "https") || uri.host.isNullOrBlank()) return null
+                if (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") || uri.host.isNullOrBlank() || uri.userInfo != null) return null
                 ActionParameters(url = url)
             }
             ActionType.HTTP_WEBHOOK -> {
@@ -200,7 +258,9 @@ object JsonCommandParser {
             ActionType.OPEN_DIALER, ActionType.MOBILE_DATA_ON, ActionType.MOBILE_DATA_OFF, ActionType.WIFI_ON, ActionType.WIFI_OFF,
             ActionType.AIRPLANE_MODE_ON, ActionType.AIRPLANE_MODE_OFF, ActionType.HOTSPOT_ON, ActionType.HOTSPOT_OFF,
             ActionType.TORCH_TOGGLE, ActionType.AUTO_BRIGHTNESS_ON, ActionType.AUTO_BRIGHTNESS_OFF, ActionType.LOCK_SCREEN,
-            ActionType.LOCATION_ON, ActionType.LOCATION_OFF -> if (p.isEmpty()) ActionParameters() else null
+            ActionType.LOCATION_ON, ActionType.LOCATION_OFF, ActionType.TAKE_SCREENSHOT,
+            ActionType.SCREEN_TIMEOUT_15S, ActionType.SCREEN_TIMEOUT_30S, ActionType.SCREEN_TIMEOUT_1M,
+            ActionType.SCREEN_TIMEOUT_5M, ActionType.SCREEN_TIMEOUT_10M -> if (p.isEmpty()) ActionParameters() else null
         }
     }
 
@@ -219,6 +279,7 @@ object JsonCommandParser {
         data class Number(val text: String) : Value()
         data class Object(val fields: Map<String, Value>) : Value()
         data class Array(val numbers: List<Int>) : Value()
+        data class Bool(val value: Boolean) : Value()
         object Other : Value()
     }
     private class InvalidJson : Exception()
@@ -296,7 +357,9 @@ object JsonCommandParser {
             val start = pos
             while (pos < input.length && input[pos] !in ",}] \t\r\n") pos++
             val token = input.substring(start, pos)
-            if (token in setOf("true", "false", "null")) return Value.Other
+            if (token == "true") return Value.Bool(true)
+            if (token == "false") return Value.Bool(false)
+            if (token == "null") return Value.Other
             if (!NUMBER.matches(token)) throw InvalidJson()
             return Value.Number(token)
         }

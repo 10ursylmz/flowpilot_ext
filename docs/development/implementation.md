@@ -1,5 +1,7 @@
 # FlowPilot — Implementation Plan
 
+Rule flows persist delayed continuations in DataStore using rule ID, execution revision, trigger index and deadline; transient event payloads are not persisted. Due entries are consumed before dispatch, and authorization and cooldown are checked again. Branches use current readings; unavailable readings prevent either branch from dispatching. Hotspot and torch holds reset after a lost reading or intervening callback change and do not survive an engine restart. Manual runs bypass waits and require sufficient state to evaluate a branch.
+
 Real native Android automation app. Kotlin, Jetpack Compose, Material 3, Gradle Kotlin DSL.
 Builds on a proven toolchain: Gradle 9.5.0, AGP 9.3.2, Kotlin 2.2.10, compileSdk 36 (Android 16),
 minSdk 26, JDK 17.
@@ -14,9 +16,11 @@ each schedule occurrence once, and restarts on boot/app update when the engine-s
 
 Additional media triggers cover playing, paused, and track changes; actions include media playback controls and Spotify/YouTube Music search and song links. See Media automation below for permission and playback limitations.
 
+The current enum surface spans **68 triggers**, **64 conditions**, and **69 actions** (including recurring interval schedules, headset/ringer/DND, device-state triggers/conditions added in PR #111, clipboard, dismiss notification, screen timeout, screenshot, calendar, SMS, variables, rule control, and `soundStopOnUnlock`).
+
 Actions can have a per-action pre-execution delay of 0-300 seconds. Configured actions can be reordered in Create and Edit screens using Move Up / Move Down controls (`ReorderableActionList`). Actions execute strictly sequentially in the configured order; each action waits for its own configured delay before executing. Engine stop cancels any pending delay and records cancellation in execution history.
 
-Rules can have a 0, 1, 5, 15, or 60-minute cooldown. Cooldown applies to all automatic trigger evaluators after a successful run updates `lastTriggeredAt`; manual test runs bypass it. A future `lastTriggeredAt` blocks safely until wall clock catches up.
+Rules support a cooldown from `0` to `1440` minutes (default presets: `0`, `1`, `5`, `15`, or `60`; stored values clamp to `0..1440`). Cooldown applies to all automatic trigger evaluators after a successful run updates `lastTriggeredAt`; manual test runs bypass it. A future `lastTriggeredAt` blocks safely until wall clock catches up.
 
 Before save or enable, `AutomationConflictAnalyzer` compares the candidate once against enabled rules outside Compose list rendering. It reports explainable opposing state actions for exact trigger targets with certain/possible confidence. Known disjoint screen/charger conditions suppress warnings; other arbitrary condition/time-window relationships remain honestly "possible" rather than claiming proof. Warning is non-blocking, exposes conflicting rule inspection, and needs an explicit override. Conflict output contains IDs, enum actions, reason, and confidence only; no notification, phone, webhook, or raw argument data.
 
@@ -140,9 +144,17 @@ app/src/main/java/com/flowpilot/app/
   analysis/
     AutomationConflictAnalyzer.kt    opposing-action analysis aligned with runtime trigger matching
   data/
+    backup/
+      BackupManager.kt               plain JSON export and v2 AES-256-GCM encrypted backup/restore
+      ImportValidator.kt             pre-mutation validation of imported rules, triggers, trees, and bounds
     model/Automation.kt              kotlinx.serialization data model with encrypted secret mapping
     security/SecretCipher.kt         Android Keystore AES-256-GCM authenticated encryption at rest
     AutomationRepository.kt          DataStore persistence (Flow) with automatic crypto migration
+  diagnostics/
+    DiagnosticText.kt                localized diagnostic label mapping
+    ReasonCode.kt                    stable reason codes for run history details
+    RuleDiagnostics.kt               per-rule diagnostic helpers
+    RunReportFormatter.kt            sanitized Markdown run report formatter
   engine/
     AutomationEngine.kt              foreground/charger/battery/schedule evaluate -> execute loop + dedupe
     LocationFetcher.kt               multi-tier live GPS lock (5s timeout) with cached fallback
@@ -206,6 +218,27 @@ app/src/main/java/com/flowpilot/app/
     ShizukuShell.kt                  Shizuku connection, safe permission check, non-daemon UserService, allowlisted `newProcess` fallback when the UserService cannot start, and the fixed-argument `HotspotBridge` process launch
   permission/
     CapabilityManager.kt             per-action and setup checks
+  places/
+    GoogleWire.kt                    Maps link redirect and wire parsing
+    MapPreview.kt                    preview metadata extraction
+    MapsInput.kt                     shared/pasted Google Maps link parsing
+    PlaceLookup.kt                   keyless Android Geocoder + Photon search
+  quicksettings/
+    FlowPilotTileService.kt          Quick Settings tile service
+  shortcut/
+    RuleShortcutActivity.kt          per-rule pinned shortcut confirmation activity
+    RuleShortcutManager.kt           ShortcutManagerCompat pin helper and MIUI permission check
+  update/
+    AppVersion.kt                    semantic version parsing and comparison
+    GitHubReleaseClient.kt           bounded GitHub Releases API client
+    UpdateDownloader.kt              DownloadManager APK download helper
+    UpdateDownloadReceiver.kt        download completion and install prompt receiver
+    UpdateNotesFormatter.kt          release notes formatting
+    UpdatePolicy.kt                  24-hour check throttle, skip, and reminder policy
+    UpdateRelease.kt                 release metadata model
+  widget/
+    FlowPilotWidgetProvider.kt       AppWidgetProvider (RemoteViews) home screen widget
+    FlowPilotWidgetToggleReceiver.kt widget pause/resume toggle broadcast receiver
 tests (Robolectric + Truth) for rule/charger/battery/schedule matching, foreground reduction, encrypted persistence, webhook templates, manual execution summaries, action executors, geofence queue persistence, diff calculation, config validation, prerequisites evaluation, and evaluator.
 ```
 
@@ -265,6 +298,10 @@ DeviceFlipTracker tracks device physical placement and orientation changes using
 
 GeofenceTracker integrates with Google Play Services GeofencingClient to register, synchronize, and tear down circular hardware geofences. Geofencing is completely event-driven with zero idle CPU wake-locks. GeofenceState provides pure domain logic for config validation (isValidGeofenceConfig: latitude in -90..90, longitude in -180..180, excluding 0.0,0.0; radius in 50..1000m), registration diff calculation (calculateGeofenceDiff), and location prerequisites evaluation (evaluateGeofencePrerequisites: ACCESS_FINE_LOCATION, ACCESS_BACKGROUND_LOCATION "Allow all the time", and system location enabled). Update synchronization unregisters modified or removed geofences first, waiting for unregister completion before re-registering modified rules to prevent request ID collisions in Google Play Services. When a boundary is crossed, Google Play Services delivers ACTION_GEOFENCE_TRANSITION to GeofenceBroadcastReceiver via explicit PendingIntent, exempting the app from API 31+ background foreground service start restrictions. GeofenceBroadcastReceiver extracts transitions, enqueues them into DataStore (geofence_event_queue, capped at 50 entries to prevent unbounded storage), updates diagnostics, and calls AutomationService.reconcileEnabled. Transitions older than 2 hours are discarded on drain. RuleEvaluator.evaluateGeofence matches rules on automation ID, trigger event (GEOFENCE_ENTER vs GEOFENCE_EXIT), cooldown, and conditions. On engine shutdown, if the engine remains enabled, geofences stay active in the OS to wake the service upon arrival; geofences are fully unregistered from Google Play Services only when the engine is explicitly turned off. Live registration diagnostics (REGISTERED, UNREGISTERED, TRANSITION_ENTER, TRANSITION_EXIT, REGISTRATION_FAILED, RECEIVER_ERROR) are published to DataStore and displayed on Home and Detail screens.
 
+The geofence editor stages Android text shares in memory and applies a selected point in one trigger update. MapsLinks ignores camera coordinates and restricts HTTPS redirect destinations. Shared links are handled separately from typed text. For typed text, try the Android geocoder and optionally bias the search locally. When no matching name is available or the user requests another search, send only the search text to Photon. Keep the provider name and point together. Never synthesize a venue from text input, a unit number or a plus code. Only user-selected results enter the editor.
+
+Wi-Fi radio transitions use a separate demand-driven receiver. Stable switch states seed once without replay, independent of SSID access. Conditional area checks use a recent cached fix on demand. Import and export use Android document contracts. Export prepares content before opening the picker and retains only that document in the ViewModel during rotation. No password is saved in the instance state.
+
 Queue retention and coordinate freshness are independent. The receiver persists the triggering location fix time separately from event receipt time; legacy events without a fix time are untrusted. For each location-template action, after its delay, fixes less than 60 seconds old are reused. Stale, future, missing, or invalid fixes require a fresh lookup; if unavailable, location template values remain empty. A geofence target is never substituted for device coordinates.
 
 AutoRotateExecutor writes `Settings.System.ACCELEROMETER_ROTATION` to `1` (free rotation) or `0`
@@ -308,12 +345,12 @@ Execution history persists `ActionResultCode` plus safe arguments for new record
 
 ### Diagnostics & troubleshooting
 
-- **Execution history, failure grouping, and structured action diagnostics:** Execution history persists the last 100 runs (`MAX_HISTORY_ENTRIES`) and only records rules that reach execution. `ActionResult` and `ActionExecutionRecord` carry an optional `ActionDiagnostic` payload (defaulting to `null` for legacy JSON compatibility) with non-content `ActionDiagnosticReason` enums (`MALFORMED_LINK`, `INVALID_LINK_COMPONENTS`, `UNSUPPORTED_LINK_HOST`, `INVALID_LINK_PATH`, `MISSING_VIDEO_ID`, `MULTIPLE_VIDEO_IDS`, `INVALID_VIDEO_ID_LENGTH`, `INVALID_VIDEO_ID_CHARACTERS`) and bounded numeric metadata (`0..1000`, such as expected 11-character vs. observed video ID lengths from `MusicLinkValidator.diagnoseInvalidLink`). `HistoryScreen` groups repeated non-successful runs by `(ruleId, actionType, reason)` only when the entry has a non-blank `ruleId` and exactly one failed action with a non-null `ActionDiagnostic`; entries with multiple failed actions remain ungrouped so a combined failure is never attributed to a single cause. Raw URLs, notification bodies, phone numbers, credentials, and exception strings are never stored.
+- **Execution history, failure grouping, and structured action diagnostics:** Execution history persists the last 100 runs (`MAX_HISTORY_ENTRIES`) and only records rules that reach execution. `ActionResult` and `ActionExecutionRecord` carry an optional `ActionDiagnostic` payload (defaulting to `null` for legacy JSON compatibility) with 29 non-content `ActionDiagnosticReason` enum values (`MALFORMED_LINK`, `INVALID_LINK_COMPONENTS`, `UNSUPPORTED_LINK_HOST`, `INVALID_LINK_PATH`, `MISSING_VIDEO_ID`, `MULTIPLE_VIDEO_IDS`, `INVALID_VIDEO_ID_LENGTH`, `INVALID_VIDEO_ID_CHARACTERS`, `SHIZUKU_NOT_RUNNING`, `SHIZUKU_PERMISSION_REQUIRED`, `BLUETOOTH_PERMISSION_REQUIRED`, `SETTINGS_PERMISSION_REQUIRED`, `DND_PERMISSION_REQUIRED`, `VOLUME_PERMISSION_REQUIRED`, `VOLUME_BELOW_MINIMUM`, `SYSTEM_COMMAND_FAILED`, `STATE_UNAVAILABLE`, `STATE_MISMATCH`, `TARGET_APP_UNAVAILABLE`, `INVALID_INPUT`, `HANDLER_UNAVAILABLE`, `NOTIFICATION_PERMISSION_REQUIRED`, `PHONE_PERMISSION_REQUIRED`, `SMS_PERMISSION_REQUIRED`, `MEDIA_SESSION_UNAVAILABLE`, `NOT_NOTIFICATION_TRIGGER`, `NOTIFICATION_LISTENER_DISCONNECTED`, `NETWORK_TIMEOUT`, `NETWORK_FAILURE`) and bounded numeric metadata (`0..1000`, such as expected 11-character vs. observed video ID lengths from `MusicLinkValidator.diagnoseInvalidLink`). `HistoryScreen` groups repeated non-successful runs by `(ruleId, actionType, reason)` only when the entry has a non-blank `ruleId` and exactly one failed action with a non-null `ActionDiagnostic`; entries with multiple failed actions remain ungrouped so a combined failure is never attributed to a single cause. Raw URLs, notification bodies, phone numbers, credentials, and exception strings are never stored.
 - **Additional observed action failures:** Selected executor branches attach safe reason enums for Shizuku availability or authorization, relevant Android permissions, failed system commands, unavailable or mismatched readback, unavailable target apps or handlers, invalid input, unavailable media sessions, and network timeouts or failures. Reasons describe only the branch actually observed; unclassified exceptions and failures remain generic rather than being assigned a speculative cause. Legacy records without diagnostics remain readable. The 2026-11-14 JDK 17 release gate passed; physical-device coverage remains partial.
 - **Webhook HTTP status:** History extracts only a three-digit 300–599 status from an exact recognized webhook failure message for failed webhook actions, including the known legacy format. It never renders the stored message itself; unrecognized or modified messages remain generic.
-- **Safe per-action template diagnostics:** Because notification keyword matching checks combined `text` and `bigText` while `${notification.text}` resolves only the primary `EXTRA_TEXT`, a rule can match on `bigText` while `${notification.text}` evaluates empty. During both `AutomationEngine` and `ManualRuleRunner` dispatch, `TemplateDiagnostics.forAction` inspects only the template fields consumed by the executed action (`NOTIFICATION_TITLE`, `NOTIFICATION_BODY`, `MUSIC_QUERY`, `MUSIC_LINK`, `URL`, `TTS_TEXT`, `ALARM_MESSAGE`, `TIMER_MESSAGE`, `WEBHOOK_URL`, `WEBHOOK_HEADERS`, `WEBHOOK_BODY`, `PHONE_NUMBER`, `SMS_RECIPIENT`, `SMS_MESSAGE`, `CALENDAR_TITLE`, `CALENDAR_DESCRIPTION`, `CALENDAR_LOCATION`; the JSON command source is not included) using `TemplateRenderer` in strict mode with a side-effect-free time provider. Each `ActionExecutionRecord` stores `templateDiagnostics: List<ActionTemplateDiagnostic>` (defaulting to empty for legacy records), recording whether `notification.text` and `notification.bigText` were `MISSING`, `EMPTY`, or `PRESENT` alongside `hasParseErrors`, `hasUnknownVariables`, `analysisFailed`, and `renderedEmpty`, without retaining raw templates, event values, or rendered strings.
+- **Safe per-action template diagnostics:** Because notification keyword matching checks combined `text` and `bigText` while `${notification.text}` resolves only the primary `EXTRA_TEXT`, a rule can match on `bigText` while `${notification.text}` evaluates empty. During both `AutomationEngine` and `ManualRuleRunner` dispatch, `TemplateDiagnostics.forAction` inspects only the template fields consumed by the executed action (`NOTIFICATION_TITLE`, `NOTIFICATION_BODY`, `MUSIC_QUERY`, `MUSIC_LINK`, `URL`, `TTS_TEXT`, `ALARM_MESSAGE`, `TIMER_MESSAGE`, `WEBHOOK_URL`, `WEBHOOK_HEADERS`, `WEBHOOK_BODY`, `PHONE_NUMBER`, `SMS_RECIPIENT`, `SMS_MESSAGE`, `CALENDAR_TITLE`, `CALENDAR_DESCRIPTION`, `CALENDAR_LOCATION`, `CLIPBOARD_TEXT`; the JSON command source is not included) using `TemplateRenderer` in strict mode with a side-effect-free time provider. Each `ActionExecutionRecord` stores `templateDiagnostics: List<ActionTemplateDiagnostic>` (defaulting to empty for legacy records), recording whether `notification.text` and `notification.bigText` were `MISSING`, `EMPTY`, or `PRESENT` alongside `hasParseErrors`, `hasUnknownVariables`, `analysisFailed`, and `renderedEmpty`, without retaining raw templates, event values, or rendered strings.
 
-Normal JSON export/share removes webhook URL, headers, and body; normal imports disable rules. Encrypted full backup uses a portable AES-256-GCM envelope with PBKDF2-HMAC-SHA256 (100,000 iterations), random 16-byte salt, random 12-byte IV, and a six-character minimum password. It preserves full rule data, including secret fields and enabled state. Format/version/KDF bounds, password, and GCM authentication are verified before import mutation; imported secrets are re-encrypted with the target device's Android Keystore. Execution history, geofence queue/diagnostics, engine state, Android permissions, Shizuku state, and TTS cache are excluded.
+Normal JSON export/share leaves out phone numbers, SMS sender filters, webhook details, JSON command source, and calendar accounts; normal imports disable rules. Encrypted full backup uses format version `2` with a portable AES-256-GCM envelope, PBKDF2-HMAC-SHA256 (`600,000` iterations), random 16-byte salt, random 12-byte IV, and an `8`-character minimum password. Legacy format version `1` backups (`100,000` iterations, `6`-character minimum password) remain restorable. It preserves full rule data, including secret fields and enabled state. Format/version/KDF bounds, password, and GCM authentication are verified before import mutation; imported secrets are re-encrypted with the target device's Android Keystore. Execution history, geofence queue/diagnostics, engine state, Android permissions, Shizuku state, and TTS cache are excluded.
 
 Volume actions use the corresponding Android audio stream without showing a system volume overlay; the
 minimum check, discrete-step conversion and readback behavior are described under Volume actions above.
@@ -370,6 +407,10 @@ Debug builds create no release client, skip automatic and manual checks, and hid
 
 ## Recurring interval trigger core (#91)
 
-`TriggerDefinition.Schedule` supports an optional `intervalMinutes` (1?1440), paired nullable `windowStartMinute`/`windowEndMinute` (0?1439), and `scheduledDays` (ISO Monday=1, Sunday=7; empty means every day). The two endpoints are inclusive; equal endpoints are invalid. An overnight window belongs to its starting day. Without a window, cadence starts at local midnight. Cadence starts at the local window start and advances in elapsed time, with each candidate checked in the device time zone. DST gaps produce no nonexistent local times; repeated hours retain elapsed cadence. `nextIntervalOccurrence` returns the first instant strictly after the supplied instant.
+`TriggerDefinition.Schedule` supports an optional `intervalMinutes` (1–1440), paired nullable `windowStartMinute`/`windowEndMinute` (0–1439), and `scheduledDays` (ISO Monday=1, Sunday=7; empty means every day). The two endpoints are inclusive; equal endpoints are invalid. An overnight window belongs to its starting day. Without a window, cadence starts at local midnight. Cadence starts at the local window start and advances in elapsed time, with each candidate checked in the device time zone. DST gaps produce no nonexistent local times, and a window start inside a gap begins at the first real instant after it (a window entirely inside the gap has no occurrence that day); repeated hours retain elapsed cadence. `nextIntervalOccurrence` returns the first instant strictly after the supplied instant.
 
-Engine startup and restart do not replay previous occurrences. Following a delay the engine claims at most one occurrence per trigger, no more than five minutes old. In-memory instant watermarks suppress repeat execution after clock rollback; changing time zone primes the scheduler again. Like existing schedules this is best effort while the foreground engine runs: Android sleep, process and battery restrictions can delay or prevent execution. It is not a reliable wake-up alarm. No extra alarm, wake lock or permission is used. The editor and physical-device background/sleep verification remain pending.
+Engine startup and restart do not replay previous occurrences. Following a delay the engine claims at most one occurrence per trigger, no more than five minutes old. In-memory instant watermarks suppress repeat execution after clock rollback; changing time zone primes the scheduler again. Like existing schedules this is best effort while the foreground engine runs: Android sleep, process and battery restrictions can delay or prevent execution. It is not a reliable wake-up alarm. No extra alarm, wake lock or permission is used. Editor UI is shipped (v2.4.0); screen-off/background verification remains pending.
+
+## Device-state observations
+
+Enabled rules request only their watched settings. The first valid sample seeds each trigger. A missing reading clears the previous sample. Hotspot on Android 16+ observes tethered Wi-Fi interfaces, independent of client Wi-Fi. New triggers keep independent targets in typed definitions. Maps accepts selected markers and can offer one explicitly labelled Android address match. Physical device testing is pending.

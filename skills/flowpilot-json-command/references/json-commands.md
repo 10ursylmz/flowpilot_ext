@@ -1,4 +1,6 @@
-# JSON commands (2.3.0)
+# JSON commands (2.4.0+ / main)
+
+Delayed rule flows do not persist their triggering SMS or notification payload. A JSON command sourced from such an event cannot recover that payload after the wait; use a source independent of the transient event for delayed execution.
 
 The configured source template is limited to 4,000 characters by `TemplateRenderer`; the rendered JSON has the separate 16,384 UTF-16-unit parser limit below. The configured source is encrypted with Android Keystore. Normal single-rule and full exports clear it, so re-enter the source after normal import; encrypted exports preserve it.
 
@@ -14,11 +16,11 @@ The **Run JSON command** action renders its configured source template once, the
 {"version":1,"id":"request-42","action":"TORCH_ON","params":{}}
 ```
 
-Only `version`, `id`, `action`, `params`, and optional `token` are allowed at the root. `token` is a string of at most 128 characters; when the rule source starts with a line `@token=SECRET`, the command is rejected (`unauthorized`) unless `token` equals SECRET (constant-time comparison); without that line the field is ignored. `version` is required and must be the JSON number written exactly `1` (not `1.0`, `1e0`, or a string). `id` is optional: if present it is a nonblank string of at most 128 UTF-16 code units. `action` is a required case-sensitive string; `params` is a required object. Input is limited to 16,384 UTF-16 code units before parsing and each string value in `params` to 4,096 UTF-16 code units. Unknown keys, types, actions, versions, missing fields, malformed JSON, and duplicate keys fail rather than being ignored. Arrays are accepted only for alarm `days`; arbitrary nested objects are not accepted. There is no arbitrary intent or shell action. `EXECUTE_JSON_COMMAND` is explicitly rejected to prevent recursive JSON execution.
+Only `version`, `id`, `action`, `params`, and optional `token` are allowed at the root. `token` is a string of at most 128 characters; when the raw rule source **starts at index 0** with a line `@token=SECRET` (no leading whitespace; value trimmed up to the first `\r`/`\n`), the command is rejected (`unauthorized`, with `id` retained) unless `token` equals `SECRET` (constant-time SHA-256 comparison). If the secret after `@token=` is blank or the line is absent, token checking is skipped. `version` is required and must be the JSON number written exactly `1` (not `1.0`, `1e0`, or a string). `id` is optional: if present it is a nonblank string of at most 128 UTF-16 code units. `action` is a required case-sensitive string; `params` is a required object. Input is limited to 16,384 UTF-16 code units before parsing and each string value in `params` to 4,096 UTF-16 code units (for `CREATE_RULE`, `ImportValidator` enforces a 64 KiB `MAX_STRING` bound inside `params.rule`). Unknown keys, types, actions, versions, missing fields, malformed JSON, and duplicate keys fail rather than being ignored (note: `CREATE_RULE` uses `kotlinx.serialization` JSON parsing inside `params.rule`). Arrays are accepted only for alarm `days` and fields inside `CREATE_RULE.params.rule`; nested objects are accepted only inside `CREATE_RULE.params.rule`. Booleans (`true`/`false`) are accepted for boolean parameters such as `PLAY_SOUND.stopOnUnlock` and `SET_RULE_ENABLED.enabled`. There is no arbitrary intent or shell action. `EXECUTE_JSON_COMMAND` is explicitly rejected to prevent recursive JSON execution.
 
 ## Actions and parameters
 
-All `ActionType` actions except `EXECUTE_JSON_COMMAND` are supported. Names and enum values are case-sensitive; extra parameters are rejected. Strings cannot be null and are bounded by the global 4,096 UTF-16-unit limit unless a smaller limit is specified. Integers must be JSON integer literals, not strings, fractions or exponent notation, and must fit signed 64-bit range. Ranges are inclusive. Optional fields use the stated defaults only when omitted; a present value must have the correct type.
+All `ActionType` actions except `EXECUTE_JSON_COMMAND` are supported. Names and enum values are case-sensitive; extra parameters are rejected. Strings cannot be null and are bounded by the global 4,096 UTF-16-unit limit unless a smaller limit is specified. Integers must be JSON integer literals, not strings, fractions or exponent notation, and must fit signed 64-bit range. Booleans must be JSON `true`/`false` literals. Ranges are inclusive. Optional fields use the stated defaults only when omitted; a present value must have the correct type.
 
 The following actions require exactly `params: {}`:
 
@@ -28,14 +30,14 @@ The following actions require exactly `params: {}`:
 | Power and appearance | `BATTERY_SAVER_ON`, `BATTERY_SAVER_OFF`, `DARK_THEME_ON`, `DARK_THEME_OFF`, `AUTO_ROTATE_ON`, `AUTO_ROTATE_OFF`, `AUTO_BRIGHTNESS_ON`, `AUTO_BRIGHTNESS_OFF` |
 | Sound and interruption | `DND_ON`, `DND_OFF`, `SOUND_PROFILE_NORMAL`, `SOUND_PROFILE_VIBRATE`, `SOUND_PROFILE_SILENT` |
 | Connectivity | `MOBILE_DATA_ON`, `MOBILE_DATA_OFF`, `WIFI_ON`, `WIFI_OFF`, `AIRPLANE_MODE_ON`, `AIRPLANE_MODE_OFF`, `HOTSPOT_ON`, `HOTSPOT_OFF`, `LOCATION_ON`, `LOCATION_OFF` |
-| Device and phone | `TORCH_ON`, `TORCH_OFF`, `TORCH_TOGGLE`, `LOCK_SCREEN`, `OPEN_DIALER` |
+| Device and phone | `TORCH_ON`, `TORCH_OFF`, `TORCH_TOGGLE`, `LOCK_SCREEN`, `OPEN_DIALER`, `TAKE_SCREENSHOT`, `SCREEN_TIMEOUT_15S`, `SCREEN_TIMEOUT_30S`, `SCREEN_TIMEOUT_1M`, `SCREEN_TIMEOUT_5M`, `SCREEN_TIMEOUT_10M` |
 
 All other supported actions use these fields:
 
 | Action | Required `params` | Optional `params` and defaults |
 | --- | --- | --- |
 | `VIBRATE` | none | `pattern`: `PULSE` (default), `DOUBLE_TAP`, `ALERT`, `HEARTBEAT`, `TRIPLE_TAP`, `SOS`; integer `durationMs` 80..800 (220); integer `amplitude` 1..255 (180) |
-| `PLAY_SOUND` | `uri` for `CUSTOM` | `preset`: `NOTIFICATION` (default), `ALARM`, `RINGTONE`, `CUSTOM`; integer `durationMs` 1000..60000 (3000). For `CUSTOM`, `uri` is a string with `content` or `android.resource` scheme and nonblank authority; for other presets `uri` must be omitted. Actual file access is checked at execution. |
+| `PLAY_SOUND` | `uri` for `CUSTOM` | `preset`: `NOTIFICATION` (default), `ALARM`, `RINGTONE`, `CUSTOM`; integer `durationMs` 1000..60000 (3000); boolean `stopOnUnlock` (default `false`; when `true`, playback stops when the device is unlocked). `ALARM` plays on the Android alarm stream (`USAGE_ALARM`); other presets use the notification event stream. For `CUSTOM`, `uri` is a string with `content` or `android.resource` scheme and nonblank authority; for other presets `uri` must be omitted. Actual file access is checked at execution. |
 | `SET_MEDIA_VOLUME`, `SET_NOTIFICATION_VOLUME`, `SET_ALARM_VOLUME`, `SET_SCREEN_BRIGHTNESS` | integer `percent` 0..100 | none |
 | `MEDIA_PLAY`, `MEDIA_PAUSE`, `MEDIA_TOGGLE`, `MEDIA_NEXT`, `MEDIA_PREVIOUS` | none | string `targetPackage` (default empty, selecting an active session) |
 | `SPEAK_TEXT` | nonblank string `text`, at most 2,000 UTF-16 units | string `voiceName` (default empty); JSON number `speechRate`, converted to finite Float in 0.5..2.0 (default 1.0) |
@@ -79,9 +81,78 @@ For a device-specific, partial inventory of observed voice names, see the [Xiaom
 
 Webhook methods, after trimming and uppercasing, are `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`; a nonempty body is permitted only for `POST`, `PUT` or `PATCH`. `headers` is a string of newline-separated `Name: value` lines, not a JSON object; blank and `#` comment lines are allowed. Header syntax and forbidden transport headers are validated. The HTTPS destination is subject to the executor's address safety checks, TLS verification and no redirects; an HTTP 2xx response indicates request success, not downstream delivery. JSON string bounds also apply to URL, headers and body.
 
+## Variables and rule control
+
+| Action | Parameters |
+| --- | --- |
+| `SET_VARIABLE` | `name` (matches `^[A-Za-z0-9_.-]{1,40}$`), `value` (may be empty, at most 200 chars), optional `revertAfterMinutes` 0-1440 |
+| `SET_RULE_ENABLED` | `ruleName` (nonblank, at most 200 UTF-16 units, exactly one case-insensitive match), `enabled` (JSON boolean), optional `revertAfterMinutes` 0-1440 |
+
+Variables persist on the device (up to 64) and are matched by the Variable equals condition. A revert restores the value or enabled state seen just before the first change; pending reverts are stored on the device and applied by the running engine, so they wait while the engine is stopped.
+
+## Creating rules (`CREATE_RULE`)
+
+Envelope: `{"version":1,"action":"CREATE_RULE","params":{"rule":{...}}}`. `params` has exactly one key, `rule`, using the backup-export `Automation` schema. These fields are stripped on import: `id`, `createdAt`, `lastTriggeredAt`, `enabled`, `executionRevision`, `executionLeaseToken`, `executionLeaseExpiresAt`. A token is optional, as for other commands: if the executing rule's raw source starts with `@token=SECRET`, the command must repeat `SECRET` in `token`; without it, anyone who can produce a matching message can add rules. The new rule is always created **disabled** (`enabled = false`) and validated like a backup import; rejection leaves no partial rule. Results use the normal `${command.*}` variables (success message: `"Rule created (disabled)"`).
+
+Optional `flow` contains `waitMinutes` (0–1440), `branch` (a nonempty condition group), `elseActions` (action IDs, only with a branch), `holdMinutes` (per-trigger durations, 0–1440) and `restart`. Nonzero holds are supported only for HOTSPOT_ON/OFF and TORCH_ON/OFF. Plain exports replace variable comparison values in the branch with `[REDACTED]`; restore the intended value after importing.
+
+### Supported rule-level fields and limits
+- `name` (required), `label` (optional, max 40 chars), `cooldownMinutes` (`0..1440`), `flipScreenOffDetection` (boolean, default `false`), `stateValue` (int, default `30`).
+- `actions`: array of `ActionType` names (up to 100 items, `MAX_ITEMS = 100`); `actionDelays`: optional list of per-action delays (`0..300` seconds, length `<= effectiveActions.size`).
+- `conditions`: flat array (up to 100 items). Superseded when `conditionTree` is present.
+- `DISMISS_NOTIFICATION` inside a rule requires at least one `NOTIFICATION_RECEIVED` trigger.
+- `jsonCommandSource`, `webhookUrl`, `webhookHeaders`, and `webhookBody` must not contain encrypted ciphertext (`SecretCipher.isEncrypted` is rejected). `jsonCommandSource`, `ttsText`, and `clipboardText` are capped at 4,000 chars and template variables are validated against the rule's trigger union.
+- Range differences between `ImportValidator` (inside `CREATE_RULE`) and single-command JSON parsing:
+  - `vibrationDurationMs`: `1..60000` in `CREATE_RULE` (vs `80..800` in standalone `VIBRATE`).
+  - `soundDurationMs`: `1..60000` in `CREATE_RULE` (vs `1000..60000` in standalone `PLAY_SOUND`).
+  - `webhookTimeoutSeconds`: `1..300` in `CREATE_RULE` (vs `1..60` in standalone `HTTP_WEBHOOK`).
+
+### Triggers (`TriggerEvent` — 68 total)
+Single-trigger rules use `triggerEvent` plus event-specific top-level fields. Multi-trigger OR rules use:
+
+```json
+"triggerDefinitions": {"version": 1, "items": [...]}
+```
+
+`triggerDefinitions` accepts 1–5 items (`MAX_TRIGGERS = 5`) and supersedes legacy top-level trigger fields. Polymorphic `@SerialName` values match `TriggerEvent` names except the 28 device-state events, which use `"DEVICE_STATE"` with `{"event": "<TriggerEvent>", "target": <Int>}` (`target` default `30`; `0..100` for `MEDIA_VOLUME`/`NOTIFICATION_VOLUME`/`ALARM_VOLUME`/`SCREEN_BRIGHTNESS`, `{15,30,60,300,600}` for `SCREEN_TIMEOUT`, ignored for boolean device states).
+
+| Category | `TriggerEvent` values and key fields |
+| --- | --- |
+| `APP` | `APP_OPENED`, `APP_CLOSED` (`appPackage` regex `^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$`, `appName`) |
+| `POWER` | `CHARGER_CONNECTED`, `CHARGER_DISCONNECTED`, `BATTERY_BELOW`, `BATTERY_ABOVE` (`batteryLevel` `0..100`), `BATTERY_SAVER_ON`, `BATTERY_SAVER_OFF` |
+| `DISPLAY` | `SCREEN_ON`, `SCREEN_OFF`, `DEVICE_LOCKED`, `DEVICE_UNLOCKED`, `DARK_THEME_ON`, `DARK_THEME_OFF`, `AUTO_ROTATE_ON`, `AUTO_ROTATE_OFF`, `AUTO_BRIGHTNESS_ON`, `AUTO_BRIGHTNESS_OFF`, `TORCH_ON`, `TORCH_OFF`, `SCREEN_BRIGHTNESS` (`stateValue` `0..100`), `SCREEN_TIMEOUT` (`stateValue` in `{15,30,60,300,600}`), `LIGHT_BELOW`, `LIGHT_ABOVE` (`lightLux` `0..1_000_000`) |
+| `TIME` | `TIME_SCHEDULE` (`scheduledMinute` `0..1439`, `scheduledDays` set of `1..7`, optional `intervalMinutes` `1..1440`, `windowStartMinute`/`windowEndMinute` `0..1439` and unequal when interval set) |
+| `NETWORK` | `WIFI_ENABLED`, `WIFI_DISABLED`, `WIFI_CONNECTED`, `WIFI_DISCONNECTED` (`wifiSsid`), `HOTSPOT_ON`, `HOTSPOT_OFF`, `AIRPLANE_MODE_ON`, `AIRPLANE_MODE_OFF`, `MOBILE_DATA_ON`, `MOBILE_DATA_OFF` |
+| `BLUETOOTH` | `BLUETOOTH_ON`, `BLUETOOTH_OFF`, `BLUETOOTH_CONNECTED`, `BLUETOOTH_DISCONNECTED` (`bluetoothDeviceAddress` MAC, `bluetoothDeviceName`) |
+| `NFC_TAG` | `NFC_ON`, `NFC_OFF`, `NFC_TAG_SCANNED` (`nfcTagId`) |
+| `NOTIFICATION` | `NOTIFICATION_RECEIVED` (`notificationAppPackage` blank or package regex, `notificationAppName`, `notificationKeyword`, `notificationTitleFilter`, `notificationTitleMatchMode` `CONTAINS|EXACT`, `notificationMessageFilter`, `notificationMessageMatchMode` `CONTAINS|EXACT`) |
+| `PHONE` | `CALL_RINGING`, `CALL_ANSWERED`, `CALL_OUTGOING`, `CALL_ENDED` |
+| `SMS` | `SMS_RECEIVED` (`smsSenderFilter`, `smsMatchMode` `CONTAINS|EQUALS|STARTS_WITH|REGEX|ANY`, `smsKeyword`) |
+| `MOTION` | `DEVICE_FLIPPED_DOWN`, `DEVICE_FLIPPED_UP` (`flipScreenOffDetection` boolean, default `false`), `DEVICE_SHAKE` (`shakeThreshold` `6.0..32.0`, default `20.0`) |
+| `LOCATION` | `LOCATION_ON`, `LOCATION_OFF`, `GEOFENCE_ENTER`, `GEOFENCE_EXIT` (`geofenceName`, `geofenceLatitude` `-90..90`, `geofenceLongitude` `-180..180`, `geofenceRadiusMeters` `50..1000`, default `150`) |
+| `MEDIA` | `MEDIA_PLAYING`, `MEDIA_PAUSED`, `MEDIA_TRACK_CHANGED` (`mediaTriggerPackage` blank or package regex) |
+| `SOUND` | `RINGER_NORMAL`, `RINGER_VIBRATE`, `RINGER_SILENT`, `DND_ENABLED`, `DND_DISABLED`, `NOTIFICATION_VOLUME` (`stateValue` `0..100`), `ALARM_VOLUME` (`stateValue` `0..100`) |
+| `AUDIO` | `MEDIA_VOLUME` (`stateValue` `0..100`), `HEADSET_CONNECTED`, `HEADSET_DISCONNECTED` |
+
+### Conditions (`ConditionType` — 64 total) and `conditionTree`
+Conditions can be passed as a flat `conditions` array (implicitly `AND`) or as a nested `conditionTree`:
+- Leaf: `{"type": "leaf", "condition": { ...RuleCondition... }}`
+- Group: `{"type": "group", "combinator": "AND"|"OR", "negate": false, "children": [...]}`
+- Limits: `MAX_DEPTH = 4`, `MAX_LEAVES = 32`; empty groups are rejected. When present, `conditionTree` supersedes `conditions`.
+
+| Category | `ConditionType` values and key fields |
+| --- | --- |
+| Power / Battery | `BATTERY_BELOW`, `BATTERY_ABOVE` (`batteryLevel` `0..100`), `CHARGER_CONNECTED`, `CHARGER_DISCONNECTED`, `CHARGER_TYPE` (`chargerType`: `AC|USB|WIRELESS`, default `AC`), `BATTERY_TEMPERATURE_ABOVE` (`temperatureC`, default `40`), `BATTERY_SAVER_ON`, `BATTERY_SAVER_OFF` |
+| Screen / Display / Motion | `SCREEN_ON`, `SCREEN_OFF`, `DEVICE_UNLOCKED`, `DEVICE_LOCKED`, `DARK_THEME_ON`, `DARK_THEME_OFF`, `AUTO_ROTATE_ON`, `AUTO_ROTATE_OFF`, `AUTO_BRIGHTNESS_ON`, `AUTO_BRIGHTNESS_OFF`, `TORCH_ON`, `TORCH_OFF`, `SCREEN_BRIGHTNESS` (`stateValue` `0..100`), `SCREEN_TIMEOUT` (`stateValue` in `{15,30,60,300,600}`), `LIGHT_BELOW`, `LIGHT_ABOVE` (`lightLux` `0..1_000_000`, default `100`), `FACE_UP`, `FACE_DOWN` |
+| Connectivity / Network | `WIFI_CONNECTED`, `WIFI_DISCONNECTED` (`wifiSsid`), `WIFI_ENABLED`, `WIFI_DISABLED`, `MOBILE_DATA_ON`, `MOBILE_DATA_OFF`, `AIRPLANE_MODE_ON`, `AIRPLANE_MODE_OFF`, `HOTSPOT_ON`, `HOTSPOT_OFF`, `BLUETOOTH_ON`, `BLUETOOTH_OFF`, `BLUETOOTH_DEVICE_CONNECTED`, `BLUETOOTH_DEVICE_DISCONNECTED` (`bluetoothDeviceAddress` blank or MAC, `bluetoothDeviceName`), `NFC_ON`, `NFC_OFF` |
+| Location | `LOCATION_ON`, `LOCATION_OFF`, `INSIDE_AREA`, `OUTSIDE_AREA` (`areaLatitude`, `areaLongitude`, `areaRadius` `50..1000` default `150`, `areaName`) |
+| Time | `TIME_BETWEEN` (`startMinute` `0..1439` default `1380`, `endMinute` `0..1439` default `420`), `DAYS_OF_WEEK` (`days` set of `1..7`) |
+| Audio / Sound / Calls / Media | `HEADSET_CONNECTED`, `HEADSET_DISCONNECTED`, `DND_ON`, `DND_OFF`, `RINGER_MODE` (`ringerMode`: `NORMAL|VIBRATE|SILENT`, default `NORMAL`), `MEDIA_VOLUME`, `NOTIFICATION_VOLUME`, `ALARM_VOLUME` (`stateValue` `0..100`), `CALL_RINGING`, `CALL_ACTIVE`, `CALL_IDLE`, `MEDIA_PLAYING`, `MEDIA_PAUSED` |
+| App / Variables | `APP_IN_FOREGROUND`, `APP_NOT_IN_FOREGROUND` (`appPackage` ≤ 255, `appName` ≤ 200), `VARIABLE_EQUALS` (`variableName` regex `^[A-Za-z0-9_.-]{1,40}$`, `variableValue` ≤ 200) |
+
 ## Permissions and operational risks
 
-Parsing a command does not bypass Android permissions, device capabilities, Shizuku authorization, provider availability or background-launch restrictions. Bluetooth, NFC, dark theme, mobile data, Wi-Fi, airplane mode, hotspot, location, force stop and screen locking can require a running, authorized Shizuku service; Bluetooth also needs Bluetooth permission where applicable. Battery saver may require privileged settings access or Shizuku. Brightness and auto-rotation require Modify system settings; DND and some sound-profile changes require notification-policy access. Media controls need notification-listener access and an active session; notifications need notification permission where applicable; calendar needs read/write calendar access. Alarm, timer, dialer, browser, music and app launch depend on suitable handlers and system policies. These are runtime requirements, not guarantees of success. `DISMISS_NOTIFICATION` needs notification access and a connected listener, acts only on runs started by a notification trigger (other runs fail with a non-notification-trigger reason), and its removal is requested but not verified.
+Parsing a command does not bypass Android permissions, device capabilities, Shizuku authorization, provider availability or background-launch restrictions. Bluetooth, NFC, dark theme, mobile data, Wi-Fi, airplane mode, hotspot, location, force stop and screen locking can require a running, authorized Shizuku service; Bluetooth also needs Bluetooth permission where applicable. Battery saver (`BATTERY_SAVER_ON`/`OFF`) requires `WRITE_SECURE_SETTINGS` (granted via ADB `pm grant`). Brightness and auto-rotation require Modify system settings; DND and some sound-profile changes require notification-policy access. Media controls need notification-listener access and an active session; notifications need notification permission where applicable; calendar needs read/write calendar access. Alarm, timer, dialer, browser, music and app launch depend on suitable handlers and system policies. These are runtime requirements, not guarantees of success. `DISMISS_NOTIFICATION` needs notification access and a connected listener, acts only on runs started by a notification trigger (other runs fail with a non-notification-trigger reason), and its removal is requested but not verified.
 
 `CALL_NUMBER` can place a real call and requires call permission; `SEND_SMS` sends a real message and requires SMS permission. Calls and SMS may incur carrier charges: obtain the user's explicit permission before any potentially billable call or SMS, including tests. `DIAL_NUMBER` and `OPEN_DIALER` open a dialer, and `DRAFT_SMS` opens a draft rather than directly sending it; the user can still subsequently place a billable call or send a message.
 
@@ -122,9 +193,10 @@ Following actions in the same run can use `${command.success}`, `${command.statu
 | status | success | message |
 | --- | --- | --- |
 | `invalid_command` | `false` | `Invalid or unsupported command` |
+| `unauthorized` | `false` | `Command not authorized` (`id` retained) |
 | `permission_required` | `false` | `Permission required` |
 | `execution_failed` | `false` | `Command execution failed` |
-| `success` | `true` | `Command completed` |
+| `success` | `true` | `Command completed` (`Rule created (disabled)` for `CREATE_RULE`) |
 | `unverified` | empty | `Request sent; outcome not verified` |
 
 The command outcome is available to subsequent actions, including after ordinary command failure; it is not an acknowledgement that an external recipient received anything. Payload and command ID are not stored in command history. Configured webhook/SMS actions can deliberately send the outcome or other selected values externally.
@@ -134,4 +206,4 @@ To reply via ntfy, add a subsequent HTTPS webhook POST to your ntfy server/topic
 
 Alternatively add a subsequent SMS action with `Command ${command.id}: ${command.status} — ${command.message}`. Sending requires Android SMS permission and can incur carrier charges; **obtain the user's explicit permission before sending any potentially billable SMS**, including tests. Successful submission is not proof of recipient delivery. Flashlight requires suitable hardware; notifications require Android notification permission where applicable; calendars need read/write permission; music depends on the target app and Android background-launch policy. These checks are not bypassed by JSON.
 
-Implementation sources: `JsonCommandParser.kt`, `JsonCommandExecution.kt`, `CalendarExecutor.kt`, `MusicExecutor.kt`. This describes the 2.3.0 implementation; device observations do not establish that every action or device has been tested.
+Implementation sources: `JsonCommandParser.kt`, `JsonCommandExecution.kt`, `JsonCommandToken.kt`, `VariableStore.kt`, `VariableExecutor.kt`, `ImportValidator.kt`, `Automation.kt`, `TriggerDefinition.kt`, `DeviceOptions.kt`, `CalendarExecutor.kt`, `MusicExecutor.kt`. This reflects `main` after PR #111 (`2.4.0+`); device observations do not establish that every action or device has been tested.

@@ -9,16 +9,11 @@ Automate your device with event-driven triggers, privileged system actions via S
 <br/>
 
 [![GitHub Release](https://img.shields.io/github/v/release/emi-ran/flowpilot?color=4285F4&label=Release&logo=github)](https://github.com/emi-ran/flowpilot/releases)
-[![Android Compatibility](https://img.shields.io/badge/Android-8.0%2B%20(API%2026--36)-34A853?logo=android&logoColor=white)](https://developer.android.com)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.2.10-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org)
-[![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-4285F4?logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
+[![GitHub Downloads](https://img.shields.io/github/downloads/emi-ran/flowpilot/total?color=2EA44F&label=Downloads&logo=github)](https://github.com/emi-ran/flowpilot/releases)
+[![Android Compatibility](https://img.shields.io/badge/Android-8.0%2B-34A853?logo=android&logoColor=white)](https://developer.android.com)
 [![Shizuku Supported](https://img.shields.io/badge/Shizuku-Supported-FB8C00)](https://shizuku.rikka.app)
 [![Privacy](https://img.shields.io/badge/Telemetry-Zero-00C853)](#-privacy--zero-trust-promise)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-
-<br/>
-
-[**🇺🇸 English**](README.md) &nbsp;•&nbsp; [**🇹🇷 Türkçe**](README.tr.md)
 
 <br/>
 
@@ -26,19 +21,9 @@ Automate your device with event-driven triggers, privileged system actions via S
   <a href="https://github.com/emi-ran/flowpilot/releases/latest">
     <img src="https://img.shields.io/badge/📥%20Download-Latest%20APK-4285F4?style=for-the-badge" alt="Download APK" />
   </a>
-  &nbsp;
-  <a href="#-how-flowpilot-works">
-    <img src="https://img.shields.io/badge/💡%20How%20It%20Works-Guide-34A853?style=for-the-badge" alt="How It Works" />
-  </a>
-  &nbsp;
-  <a href="#-1-tap-ready-presets">
-    <img src="https://img.shields.io/badge/⚡%20Presets-1--Tap%20Recipes-FB8C00?style=for-the-badge" alt="Presets" />
-  </a>
-  &nbsp;
-  <a href="#-shizuku-setup-guide">
-    <img src="https://img.shields.io/badge/🛡️%20Shizuku-Setup%20Guide-7F52FF?style=for-the-badge" alt="Shizuku Guide" />
-  </a>
 </p>
+
+[**🇺🇸 English**](README.md) · [**🇹🇷 Türkçe**](README.tr.md) · [How it works](#-how-flowpilot-works) · [Presets](#-1-tap-ready-presets) · [Shizuku Guide](#-shizuku-setup-guide)
 
 </div>
 
@@ -84,7 +69,7 @@ Most Android automation tools force you to choose between steep complexity, heav
     </td>
     <td width="50%">
       <h3>🔐 JSON Export &amp; Encrypted Backups</h3>
-      <p>JSON exports remove webhook URL, headers, and body but may retain other personal data; review before sharing. Protect full backups with <b>AES-256-GCM password encryption</b> (PBKDF2 with 100,000 iterations).</p>
+      <p>Basic (plain JSON) exports leave out phone numbers, SMS sender filters, webhook details, JSON command source, and calendar accounts; SMS text, Wi-Fi names, and locations stay in the file, so review before sharing. Protect full backups with <b>AES-256-GCM password encryption</b> (PBKDF2 with 600,000 iterations, 8+ character password).</p>
     </td>
   </tr>
 </table>
@@ -118,17 +103,14 @@ Most Android automation tools force you to choose between steep complexity, heav
 
 FlowPilot follows a clear, intuitive 3-step mental model:
 
-```
-┌───────────────────────────┐      ┌───────────────────────────┐      ┌───────────────────────────┐
-│       1. TRIGGER          │      │       2. CONDITIONS       │      │        3. ACTIONS         │
-│     "When this happens"   │ ───► │    "Only if all match"    │ ───► │    "Do this in order"     │
-│   (e.g., Arrive at Work)  │      │     (e.g., Weekdays Only) │      │  (Silent + Turn on Wi-Fi) │
-└───────────────────────────┘      └───────────────────────────┘      └───────────────────────────┘
+```mermaid
+flowchart LR
+    A["1. TRIGGER<br/>When this happens<br/><i>e.g., Arrive at Work</i>"] --> B["2. CONDITIONS<br/>Only if matching<br/><i>e.g., Weekdays Only</i>"] --> C["3. ACTIONS<br/>Do this in order<br/><i>Silent + Turn on Wi-Fi</i>"]
 ```
 
 ### Relatable Examples:
 - 🌙 **Bedtime Routine:** *When* the clock strikes 23:30 ➔ *Only if* charging ➔ *Turn on* Silent Mode, enable Dark Theme, and dim brightness to 10%.
-- 🔋 **Full Charge Alert:** *When* battery reaches 100% ➔ *Speak* "Phone is fully charged, please unplug" and show notification.
+- 🔋 **Full Charge Alert:** *When* battery reaches 100% while charging ➔ *Show* a notification and play a chime.
 - 🔕 **Flip to Silence:** *When* phone is placed face-down on a desk ➔ *Immediately* enable Do Not Disturb with a subtle confirmation pulse.
 
 ---
@@ -169,14 +151,18 @@ A rule can combine up to five independently configured triggers with OR semantic
 - 🔌 **Power & Battery:** Charger plugged in / unplugged, battery level rises above or drops below custom percentage.
 - 🔔 **Sound:** Ringer set to normal, vibrate or silent; Do Not Disturb turned on or off (changes made by FlowPilot's own actions are ignored to prevent loops).
 - 💡 **Screen & State:** Screen turned on/off, device unlocked.
-- ⏰ **Schedule & Time:** Daily, weekdays, weekends, or specific days and exact times, or repeating every N minutes/hours with an optional time window (repeating: next release).
+- ⏰ **Schedule & Time:** Daily, weekdays, weekends, or specific days and exact times, or repeating every N minutes/hours with an optional time window.
 - 📶 **Connectivity:** Wi-Fi connected/disconnected (any or target SSID), Bluetooth device connected/disconnected.
+  - **Device states** can be used as triggers and conditions (including Wi-Fi, mobile data, airplane mode, hotspot on Android 16+, NFC, Battery Saver, auto-brightness, dark theme, auto-rotate, location, volume, brightness, screen timeout, and locking). For example, choose Hotspot turned on, check Wi-Fi is on, then turn Wi-Fi off. Hotspot monitoring uses Android 16+ Wi-Fi tethering events. Changing the hotspot needs Shizuku. Volume and brightness use the closest supported step. Opening the engine does not replay current settings.
+  - **Named Maps links** use selected markers, structured place metadata or a unique Android address match. Check any result marked as an address match before saving.
+  - **Wi-Fi turned on/off** follows the switch even if no network connects. In a new automation, choose a trigger and action yourself or select a preset. The conditions picker hides matching trigger states. Area conditions need a recent accurate location fix.
 - 🎧 **Headset:** Headset connected/disconnected for wired, USB and Bluetooth audio outputs. Fires when the first headset output appears and when the last one is removed (extra devices and the built-in speaker are ignored); no permission needed and nothing is replayed at startup.
 - 🔄 **Sensors & Motion:**
   - **Device Flip:** Face-down on table or turned face-up (Proximity + Gravity Z-axis with 500ms debounce).
   - **Shake:** Shake detection with a per-rule strength slider (6–32 m/s²) under the trigger settings; one shake produces one trigger.
   - **Ambient Light:** Lux drops below or rises above target threshold.
 - 📍 **Hardware Geofencing:** Enter or exit defined geographical zones using Google Play Services `GeofencingClient`. Uses no idle CPU wake-lock, keeps up to 50 queued events across engine restarts, and reuses recent transition coordinates for location template variables. Older coordinates trigger a fresh lookup or leave location values empty.
+  - Tap **Find a place** to search by address, prioritize nearby results, or paste a Google Maps pin. For a shared link, choose FlowPilot in the Android share sheet, open an entry or exit trigger and tap **Use shared Maps link**. Select a result before saving. Manual coordinates still work.
 - 🏷️ **NFC Tags:** Instant hex UID matching on physical scans. Foreground ReaderMode scans run matching rules automatically; background Android discovery opens FlowPilot and requires explicit confirmation before any matching NFC automation runs.
 - 📞 **Phone & SMS:** Call ringing, answered, outgoing dialed, call ended; SMS received with keyword, prefix, regex, or exact sender matching.
 - 🔔 **Notifications:** Incoming notifications from selected apps with keyword filtering. FlowPilot's own status notifications and HyperOS volume/headphone UI notifications are ignored, and notification rules ask the system to rebind the listener if Android leaves it unbound after an in-place update or OEM process kill.
@@ -196,6 +182,11 @@ Rules execute only when their conditions pass. Combine them with AND or OR, nest
 - 📶 **Wi-Fi Network:** Require connection to a specific Wi-Fi network (SSID).
 - 🎧 **Bluetooth Device / Headset:** Require a chosen (or any) Bluetooth device, or wired/USB/Bluetooth headphones, to be connected.
 - 🔕 **Do Not Disturb, Ringer Mode, Airplane Mode:** Require DND to be on, the ringer to be normal/vibrate/silent, or Airplane mode to be on.
+- 🌐 **Radios and Location:** Require Mobile data, the Wi-Fi radio, Location, NFC, Battery Saver, or Auto-brightness to be on.
+- 🔌 **Charger Type / Battery Temperature:** Require AC, USB or wireless charging, or the battery to be at or above a temperature.
+- 🏷️ **Labels:** Tag rules and filter the home list by label.
+- 📱 **App in foreground:** Run only while a chosen app is on screen (Usage Access).
+- 🏷️ **Variable equals:** Match a persistent variable that a JSON command set (for example a mode flag).
 - 🧩 **Nested Logic:** Group conditions with per-group AND/OR, negate a group, and nest up to four levels.
 
 ---
@@ -206,12 +197,13 @@ Chain multiple actions in any custom sequence with drag-and-drop ordering and in
 When a rule is incomplete, Save points to the invalid trigger or action and explains what to correct.
 
 - 🌐 **Connectivity (via Shizuku):** Toggle Wi-Fi, Mobile Data, Airplane Mode, Bluetooth, GPS Location, and Wi-Fi Hotspot (Android 16+).
-- 🖥️ **Display & Device:** Toggle Flashlight (Torch), Dark Theme (Shizuku), Auto-rotate, Brightness level, Lock Screen (Shizuku), and Force Stop App (Shizuku).
-- 🔊 **Sound & Alerts:** Do Not Disturb (DND) toggle, Sound Profiles (Normal / Vibrate / Silent), Media, Notification and Alarm Volume (0–100%), Custom Audio playback (1–60s duration), Haptic Patterns (Pulse, Double Tap, Alert, Heartbeat, Triple Tap, SOS), and Rich Notifications. Each volume action has its own saved percentage per rule. The device's minimum and discrete volume steps limit achievable levels; a request below the minimum or a failed system readback is reported as a failure. Notification and ringtone volumes may be linked by the device.
+- 🖥️ **Display & Device:** Toggle Flashlight (Torch), Dark Theme (Shizuku), Auto-rotate, Auto-brightness, Brightness level, Lock Screen (Shizuku), Battery Saver (Shizuku or `WRITE_SECURE_SETTINGS`), NFC (Shizuku), and Force Stop App (Shizuku).
+- 🔊 **Sound & Alerts:** Do Not Disturb (DND) toggle, Sound Profiles (Normal / Vibrate / Silent), Media, Notification and Alarm Volume (0–100%), Play Sound (Notification, Alarm on the alarm stream, Ringtone, or Custom audio; 1–60s duration, optional stop when unlocked), Haptic Patterns (Pulse, Double Tap, Alert, Heartbeat, Triple Tap, SOS), and Rich Notifications. Each volume action has its own saved percentage per rule. The device's minimum and discrete volume steps limit achievable levels; a request below the minimum or a failed system readback is reported as a failure. Notification and ringtone volumes may be linked by the device.
 - 🎵 **Media Controls:** Play, pause, play/pause toggle, next track, or previous track, optionally targeting a selected media app. Notification access is required to access media sessions; availability depends on the player.
 - 🔔 **Dismiss Notification:** For rules triggered by a received notification, dismiss that notification or every active notification from the same app. Needs notification access and a connected listener; the notification key is a transient event value that is never stored or logged, and removal is requested but not verified. Rules using it must have a Notification received trigger.
 - 🎵 **Find or open a song:** Search Spotify or YouTube Music by title, or open a supported song link in the selected app. Both fields support trigger variables such as `${notification.text}`; a resolved link must match the selected service. YouTube Music links are trimmed at both ends before validation. Automatic playback is not guaranteed and depends on the player, account and Android background-launch restrictions.
   The editor marks missing or disabled music apps; saving and manual execution require the selected app to be installed and enabled.
+- 📸 **Screen timeout and screenshot:** Set the screen timeout (15 s to 10 min) or take a screenshot (Shizuku; completion is not verifiable).
 - 🗣️ **Offline Speech (TTS):** Speak custom messages using Android's on-device TTS engine with speech rate control. The voice picker includes **System default** (the phone's offline TTS voice, or the best offline fallback) and previews sample text in the selected voice's language. Templates can include trigger data such as `${notification.text|stripPrefix:"tts"|trim}`, `${sms.otp}`, `${call.state}`, and `${batteryPercent}`; audio is synthesized on demand and cached.
 - ⏱️ **Clock & Timers:** Request a system alarm with an optional templated label and selected repeat days, or start a timer (1s–24h). The Clock app controls confirmation, actual scheduling, and post-dismissal deletion.
 - 📅 **Calendar event:** Create an event directly in a selected writable calendar with templated details, optional daily, weekly, monthly or yearly recurrence and a preset or custom reminder up to four weeks before. Each trigger creates a new event or series; the calendar provider controls reminders and synchronization. Calendar permissions and an explicit selection are required.
@@ -219,7 +211,7 @@ When a rule is incomplete, Save points to the invalid trigger or action and expl
 - 💬 **Phone & SMS:** Open dialer, place direct phone call, send automated background SMS, or prepare SMS draft.
 - 🔗 **HTTPS Webhook:** Send outbound HTTP requests (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`) with custom headers, JSON body, AES-256-GCM Keystore encrypted secrets, and dynamic template variables.
 - 📋 **Copy to clipboard:** Copy rendered text, such as an SMS OTP via `${sms.otp}`, to the clipboard. Copied text is never logged or stored in history, and Android 13+ hides it in clipboard previews.
-- 🧾 **JSON commands:** Run a bounded, versioned command from a notification, SMS, or another template source. All normal actions are supported; nested `EXECUTE_JSON_COMMAND` is rejected. Existing action permissions and capability checks still apply, but by default the receiver does not authenticate senders; to require a shared secret, start the source template with a line `@token=YOUR_SECRET` and include `"token":"YOUR_SECRET"` in each command (opt-in; existing rules are unchanged). Without it, matching content can trigger SMS or calls (potentially incurring charges), network changes, or device locking. Use trusted sources and restrictive filters. Subsequent webhook or SMS actions can report the result; notification title and message filters are independent. See the [command contract](skills/flowpilot-json-command/references/json-commands.md) and [installable agent skill](skills/flowpilot-json-command/SKILL.md) for the detailed schema and safety guidance. This expansion is unreleased; device verification is pending.
+- 🧾 **JSON commands:** Run a bounded, versioned command from a notification, SMS, or another template source. All normal actions are supported; nested `EXECUTE_JSON_COMMAND` is rejected. Existing action permissions and capability checks still apply, but by default the receiver does not authenticate senders; to require a shared secret, start the source template with a line `@token=YOUR_SECRET` and include `"token":"YOUR_SECRET"` in each command (opt-in; existing rules are unchanged). Without it, matching content can trigger SMS or calls (potentially incurring charges), network changes, or device locking. Use trusted sources and restrictive filters. Subsequent webhook or SMS actions can report the result; notification title and message filters are independent. See the [command contract](skills/flowpilot-json-command/references/json-commands.md) and [installable agent skill](skills/flowpilot-json-command/SKILL.md) for the detailed schema and safety guidance. `SET_VARIABLE` and `SET_RULE_ENABLED` store variables and turn other rules on or off, optionally reverting after N minutes. An agent can also send a `CREATE_RULE` command with a complete rule; it always creates the rule disabled (the shared token applies only if you configured one), so you review permissions and turn it on yourself. You can also import a `CREATE_RULE` JSON directly from the **Create automation** screen via **Import JSON** (with a one-tap **Copy AI prompt** button). `SET_VARIABLE` and `SET_RULE_ENABLED` are JSON-only. Most of these paths are covered by unit tests only.
 - 🧩 **Template Variables:** Use `${...}` in speech, notification, webhook, SMS, phone, URL, alarm, and timer text. Every template-capable action field opens the same trigger-aware picker with filters (`trim`, `stripPrefix`, `drop`, `truncate`, `lower`, `upper`, `default`, `urlencode`, `jsonescape`). Global values include `${trigger}`, `${trigger.index}`, `${batteryPercent}`, `${isCharging}`, `${wifiSsid}`, `${time}`, `${timestamp}`, and `${rule.name}`.
 
 ---
@@ -261,10 +253,11 @@ FlowPilot uses **Shizuku** to perform elevated actions (Mobile Data, Airplane Mo
 FlowPilot is engineered with an uncompromised commitment to user privacy:
 
 - 🚫 **Zero Telemetry:** No Firebase Analytics, no Sentry, no remote crash reporters, and zero tracking SDKs.
+- **Place search** uses Android suggestions and checks [OpenStreetMap](https://www.openstreetmap.org/copyright) through Photon when no name matches or you request more results. Photon receives search text without your nearby location. Android can use an optional nearby area. Pins are parsed locally and unresolved Maps links are checked with Google. If only an address is available, the venue name stays empty. No API key is required.
 - 🔄 **Optional Update Checks:** Release builds automatically check the public GitHub Releases API by default, at most once a day, without sending an account or device identifier. Disable automatic checks in Settings; manual checks remain available. Debug builds do not check.
 - 📵 **No Cloud Synchronization:** FlowPilot does not automatically synchronize rules, logs, or secrets to a cloud account. User-configured actions can send selected data to external recipients.
 - 🛡️ **Android Keystore Protection:** Webhook secrets, tokens, and sensitive headers are encrypted with AES-256-GCM using Android Keystore keys, hardware-backed when supported by the device.
-- 🙈 **Log & Diagnostic Sanitization:** Execution history and logs mask or exclude sensitive content; persistent diagnostics store non-content enums and bounded numeric metadata. Configured values, including phone numbers and webhook fields, can remain visible in the editor; standard (non-encrypted) exports redact phone numbers and webhook fields.
+- 🙈 **Log & Diagnostic Sanitization:** Execution history and logs mask or exclude sensitive content; persistent diagnostics store non-content enums and bounded numeric metadata. Configured values, including phone numbers and webhook fields, can remain visible in the editor; basic (non-encrypted) exports leave out phone numbers, SMS sender filters, webhook details, JSON command source, and calendar accounts.
 
 ### Transparent Permission Disclosures
 FlowPilot declares sensitive permissions solely to power explicit automation features:
@@ -302,8 +295,8 @@ If any check fails, do not install the APK. Gradle dependency checksums, reposit
 
 | Mode | Format | Security | Ideal For |
 | :--- | :--- | :--- | :--- |
-| **Sanitized JSON** | Plain JSON | Webhook URL, headers and body stripped; other personal data may remain | Export after reviewing remaining content before sharing |
-| **Encrypted Backup** | Encrypted Container | **AES-256-GCM + PBKDF2** (100k iterations, salt + IV) | Full backup including secrets, phone numbers, and enabled states |
+| **Basic backup** | Plain JSON | Leaves out phone numbers, SMS sender filters, webhook details, JSON command source, and calendar accounts; SMS text, Wi-Fi names, and locations remain | Export after reviewing remaining content before sharing |
+| **Full backup with password** | Encrypted Container | **AES-256-GCM + PBKDF2** (600k iterations, salt + IV, 8+ character password) | Full backup including secrets, phone numbers, and enabled states |
 
 Restoring is effortless: choose your file, enter your password, and select **Merge** or **Replace**. Secrets are automatically re-encrypted with your new device's local Android Keystore.
 
@@ -321,8 +314,10 @@ FlowPilot
 │   ├── actions/          # Executors: Shizuku, Audio, TTS, Webhook, SMS, System
 │   ├── analysis/         # AutomationConflictAnalyzer and logic checks
 │   ├── data/             # Models, JSON Serialization, DataStore Repositories, Backups
+│   ├── diagnostics/      # ReasonCode, DiagnosticText, RuleDiagnostics, RunReportFormatter
 │   ├── engine/           # Foreground AutomationService, Receivers, Sensor Trackers
 │   ├── permission/       # Capability checks and setup state
+│   ├── places/           # Keyless place search (Android Geocoder + Photon) and Maps link parsing
 │   ├── quicksettings/    # System Quick Settings Tile Service
 │   ├── shortcut/         # Per-rule home-screen shortcuts
 │   ├── ui/               # Jetpack Compose UI (Material 3 Theme, Screens, Components, Tutorial Overlay)
@@ -396,3 +391,7 @@ FlowPilot is free and open-source software licensed under the **[GNU General Pub
   <br/>
   <b>Made with ❤️ for Android Power Users</b>
 </div>
+
+Flow options can wait before continuing, evaluate an if/else condition, and choose whether a new trigger restarts a pending flow. Sustained trigger durations are available for hotspot and flashlight states. Pending flows can be cancelled from history. Else actions share the rule’s action settings; trigger changes reset sustained durations.
+
+Existing rules can be reviewed and edited as JSON from the rule details. Action delays are measured after the preceding action finishes and accumulate. The variable picker groups available placeholders by source.

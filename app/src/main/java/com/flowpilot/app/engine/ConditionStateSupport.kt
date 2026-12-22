@@ -2,14 +2,23 @@ package com.flowpilot.app.engine
 
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.location.LocationManager
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
+import androidx.core.location.LocationManagerCompat
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.provider.Settings
+import com.flowpilot.app.actions.VariableStore
 import com.flowpilot.app.data.model.Automation
 import com.flowpilot.app.data.model.ConditionType
 import com.flowpilot.app.data.model.RingerModeCondition
 import com.flowpilot.app.data.model.flattenConditions
+import com.flowpilot.app.data.model.deviceEvents
+import com.flowpilot.app.data.model.normalizedTriggers
 
 /**
  * Which on-demand [LiveSystemState] fields the enabled rules' conditions need.
@@ -21,18 +30,57 @@ data class ConditionStateDemand(
     val dnd: Boolean = false,
     val ringer: Boolean = false,
     val airplane: Boolean = false,
+    val mobileData: Boolean = false,
+    val wifiEnabled: Boolean = false,
+    val location: Boolean = false,
+    val battery: Boolean = false,
+    val variables: Boolean = false,
+    val foreground: Boolean = false,
+    val lock: Boolean = false,
+    val light: Boolean = false,
+    val flip: Boolean = false,
+    val area: Boolean = false,
+    val calls: Boolean = false,
+    val media: Boolean = false,
+    val settings: Set<String> = emptySet(),
+    val hasSettingTriggers: Boolean = false,
 ) {
     companion object {
+        private val settingTypes = deviceEvents.map { it.name }.toSet() - setOf(
+            "MOBILE_DATA_ON", "MOBILE_DATA_OFF", "AIRPLANE_MODE_ON", "AIRPLANE_MODE_OFF",
+            "LOCATION_ON", "LOCATION_OFF", "DEVICE_LOCKED",
+        )
         fun from(rules: List<Automation>): ConditionStateDemand {
             val types = rules.filter { it.enabled }
-                .flatMap { it.conditionTree?.flattenConditions() ?: it.conditions }
+                .flatMap { (it.conditionTree?.flattenConditions() ?: it.conditions) + (it.flow?.branch?.flattenConditions() ?: emptyList()) }
                 .mapTo(mutableSetOf()) { it.type }
+            val watched = rules.asSequence().filter { it.enabled }.flatMap { it.normalizedTriggers() }
+                .map { it.event }.filter { it in deviceEvents }.toSet()
+            watched.forEach { types.add(ConditionType.valueOf(it.name)) }
+            val settings = types.mapNotNullTo(mutableSetOf()) { type ->
+                val name = type.name
+                if (name !in settingTypes) null else name.removeSuffix("_ON").removeSuffix("_OFF")
+            }
             return ConditionStateDemand(
-                bluetoothDevices = ConditionType.BLUETOOTH_DEVICE_CONNECTED in types,
-                headset = ConditionType.HEADSET_CONNECTED in types,
-                dnd = ConditionType.DND_ON in types,
+                settings = settings,
+                hasSettingTriggers = watched.isNotEmpty(),
+                lock = ConditionType.DEVICE_UNLOCKED in types || ConditionType.DEVICE_LOCKED in types,
+                area = ConditionType.INSIDE_AREA in types || ConditionType.OUTSIDE_AREA in types,
+                light = ConditionType.LIGHT_BELOW in types || ConditionType.LIGHT_ABOVE in types,
+                flip = ConditionType.FACE_UP in types || ConditionType.FACE_DOWN in types,
+                calls = ConditionType.CALL_ACTIVE in types || ConditionType.CALL_RINGING in types || ConditionType.CALL_IDLE in types,
+                media = ConditionType.MEDIA_PLAYING in types || ConditionType.MEDIA_PAUSED in types,
+                bluetoothDevices = ConditionType.BLUETOOTH_DEVICE_CONNECTED in types || ConditionType.BLUETOOTH_DEVICE_DISCONNECTED in types,
+                headset = ConditionType.HEADSET_CONNECTED in types || ConditionType.HEADSET_DISCONNECTED in types,
+                dnd = ConditionType.DND_ON in types || ConditionType.DND_OFF in types,
                 ringer = ConditionType.RINGER_MODE in types,
-                airplane = ConditionType.AIRPLANE_MODE_ON in types,
+                airplane = ConditionType.AIRPLANE_MODE_ON in types || ConditionType.AIRPLANE_MODE_OFF in types,
+                mobileData = ConditionType.MOBILE_DATA_ON in types || ConditionType.MOBILE_DATA_OFF in types,
+                wifiEnabled = ConditionType.WIFI_ENABLED in types || ConditionType.WIFI_DISABLED in types,
+                location = ConditionType.LOCATION_ON in types || ConditionType.LOCATION_OFF in types,
+                variables = ConditionType.VARIABLE_EQUALS in types,
+                foreground = ConditionType.APP_IN_FOREGROUND in types || ConditionType.APP_NOT_IN_FOREGROUND in types,
+                battery = ConditionType.CHARGER_TYPE in types || ConditionType.BATTERY_TEMPERATURE_ABOVE in types,
             )
         }
     }
@@ -86,6 +134,27 @@ object ConditionStateDecoders {
 class ConditionStateReader(context: Context) {
     private val appContext = context.applicationContext
 
+    /** Replays recent usage events to find the app currently on screen; null without Usage Access. */
+    private fun currentForegroundPackage(): String? {
+        val usm = appContext.getSystemService(Context.USAGE_STATS_SERVICE) as? android.app.usage.UsageStatsManager ?: return null
+        val now = System.currentTimeMillis()
+        val events = usm.queryEvents(now - 60 * 60_000L, now) ?: return null
+        var current: String? = null
+        val event = android.app.usage.UsageEvents.Event()
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event)
+            @Suppress("DEPRECATION")
+            when (event.eventType) {
+                android.app.usage.UsageEvents.Event.MOVE_TO_FOREGROUND,
+                android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED -> current = event.packageName
+                android.app.usage.UsageEvents.Event.MOVE_TO_BACKGROUND,
+                android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED,
+                android.app.usage.UsageEvents.Event.ACTIVITY_STOPPED -> if (current == event.packageName) current = null
+            }
+        }
+        return current
+    }
+
     fun read(
         demand: ConditionStateDemand,
         base: LiveSystemState,
@@ -95,8 +164,13 @@ class ConditionStateReader(context: Context) {
         val audio = if (demand.headset || demand.bluetoothDevices) {
             appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         } else null
+        val batteryIntent = if (demand.battery) safe {
+            appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        } else null
         val outputs = if (audio != null) safe { audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() } else null
         return base.copy(
+            locked = if (demand.lock) safe { appContext.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked } else null,
+            recentFix = if (demand.area) lazy { LocationFetcher.recentCoordinates(appContext) } else null,
             connectedBluetoothAddresses = if (demand.bluetoothDevices) {
                 trackedBluetoothAddresses.mapTo(mutableSetOf()) { it.trim().uppercase() } +
                     ConditionStateDecoders.bluetoothAudioAddresses(
@@ -115,8 +189,29 @@ class ConditionStateReader(context: Context) {
                     ?.let { ConditionStateDecoders.ringerModeOf(it.ringerMode) }
             } else null,
             isAirplaneModeOn = if (demand.airplane) safe {
-                Settings.Global.getInt(appContext.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1
+                Settings.Global.getInt(appContext.contentResolver, Settings.Global.AIRPLANE_MODE_ON) == 1
             } else null,
+            isMobileDataOn = if (demand.mobileData) safe {
+                val mobile = try {
+                    if (appContext.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        appContext.getSystemService(android.telephony.TelephonyManager::class.java)?.isDataEnabled
+                    } else null
+                } catch (_: SecurityException) { null }
+                mobile ?: (Settings.Global.getInt(appContext.contentResolver, "mobile_data") == 1)
+            } else null,
+            isWifiEnabled = if (demand.wifiEnabled) safe {
+                stableWifiState((appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.wifiState)
+            } else null,
+            isLocationOn = if (demand.location) safe {
+                (appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager)
+                    ?.let { LocationManagerCompat.isLocationEnabled(it) }
+            } else null,
+            foregroundPackage = if (demand.foreground) safe { currentForegroundPackage() } else null,
+            variables = if (demand.variables) safe { VariableStore(appContext).all() } else null,
+            chargerPlugged = batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0),
+            batteryTemperatureC = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?.takeIf { it != Int.MIN_VALUE }?.let { it / 10f },
         )
     }
 

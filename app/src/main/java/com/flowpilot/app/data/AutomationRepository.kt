@@ -29,13 +29,67 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.Serializable
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "automations")
 
 /** Persists automation rules as JSON in a single DataStore preferences key. */
 class AutomationRepository(private val context: Context) {
+
+    @Serializable
+    data class PendingFlow(val id: String, val revision: Long, val dueAt: Long, val triggerIndex: Int = 0)
+
+    private val pendingFlowKey = stringPreferencesKey("pending_rule_flows")
+    private val pendingFlowSerializer = ListSerializer(PendingFlow.serializer())
+
+    private fun decodePendingFlows(raw: String?): List<PendingFlow> =
+        if (raw == null) emptyList() else json.decodeFromString(pendingFlowSerializer, raw)
+
+    val pendingFlows: Flow<List<PendingFlow>> = context.dataStore.data.map { prefs ->
+        val rules = prefs[key]?.let(::safeDecode).orEmpty().associateBy { it.id }
+        try { decodePendingFlows(prefs[pendingFlowKey]).filter { item -> rules[item.id]?.let { it.enabled && it.executionRevision == item.revision } == true } } catch (_: Exception) { emptyList() }
+    }
+
+    /** Cheap deadline check; stale entries are still consumed and validated before dispatch. */
+    suspend fun hasDuePendingFlow(now: Long): Boolean =
+        try { decodePendingFlows(context.dataStore.data.first()[pendingFlowKey]).any { it.dueAt <= now } }
+        catch (_: Exception) { false }
+
+    /** Only identifiers, revision and deadline are persisted; event payload is never stored. */
+    suspend fun enqueueFlow(id: String, revision: Long, dueAt: Long, restart: Boolean, triggerIndex: Int) = withStateLock {
+        context.dataStore.edit { prefs ->
+            val stored = loadRulesForWrite(prefs)?.firstOrNull { it.id == id }
+            if (stored?.enabled != true || stored.executionRevision != revision || stored.isCoolingDown(System.currentTimeMillis())) return@edit
+            val pending = decodePendingFlows(prefs[pendingFlowKey]).filter { item ->
+                item.id != id || item.revision == revision
+            }
+            if (!restart && pending.any { it.id == id }) return@edit
+            prefs[pendingFlowKey] = json.encodeToString(pendingFlowSerializer, pending.filterNot { it.id == id } + PendingFlow(id, revision, dueAt, triggerIndex))
+        }
+    }
+
+    suspend fun cancelPendingFlow(id: String) = withStateLock {
+        context.dataStore.edit { prefs ->
+            val pending = decodePendingFlows(prefs[pendingFlowKey])
+            prefs[pendingFlowKey] = json.encodeToString(pendingFlowSerializer, pending.filterNot { it.id == id })
+        }
+    }
+
+    /** Claims due entries atomically before any action dispatch. */
+    suspend fun consumeDueFlows(now: Long): List<PendingFlow> = withStateLock {
+        var due = emptyList<PendingFlow>()
+        context.dataStore.edit { prefs ->
+            val pending = decodePendingFlows(prefs[pendingFlowKey])
+            due = pending.filter { it.dueAt <= now }
+            if (due.isNotEmpty()) prefs[pendingFlowKey] = json.encodeToString(pendingFlowSerializer, pending.filter { it.dueAt > now })
+        }
+        due
+    }
 
     data class ExecutionReservation(
         val rule: Automation,
@@ -44,7 +98,11 @@ class AutomationRepository(private val context: Context) {
         val previousLastTriggeredAt: Long,
     )
 
-    data class ImportResult(val count: Int, val missingTtsCount: Int)
+    data class ImportResult(
+        val count: Int,
+        val missingTtsCount: Int,
+        val importedRules: List<Automation> = emptyList(),
+    )
 
     internal val rawDataStore: DataStore<Preferences>
         get() = context.dataStore
@@ -413,6 +471,7 @@ class AutomationRepository(private val context: Context) {
         actions: List<com.flowpilot.app.data.model.ActionType>,
         actionDelays: List<Int> = emptyList(),
         cooldownMinutes: Int = 0,
+        label: String = "",
         flipScreenOffDetection: Boolean = false,
         scheduledMinute: Int = 0,
         scheduledDays: Set<Int> = emptySet(),
@@ -444,6 +503,7 @@ class AutomationRepository(private val context: Context) {
         soundUri: String = "",
         soundName: String = "",
         soundDurationMs: Int = 3_000,
+        soundStopOnUnlock: Boolean = false,
         launchPackage: String = "",
         launchAppName: String = "",
         url: String = "",
@@ -491,6 +551,7 @@ class AutomationRepository(private val context: Context) {
         geofenceLongitude: Double = 0.0,
         geofenceRadiusMeters: Int = 150,
         id: String = UUID.randomUUID().toString(),
+        flow: com.flowpilot.app.data.model.RuleFlow? = null,
     ): Automation {
         val primaryAction = actions.firstOrNull() ?: com.flowpilot.app.data.model.ActionType.NFC_ON
         val automaticName = automaticAutomationName(
@@ -547,6 +608,7 @@ class AutomationRepository(private val context: Context) {
             soundUri = soundUri,
             soundName = soundName,
             soundDurationMs = soundDurationMs,
+            soundStopOnUnlock = soundStopOnUnlock,
             launchPackage = launchPackage,
             launchAppName = launchAppName,
             url = url,
@@ -594,13 +656,15 @@ class AutomationRepository(private val context: Context) {
             geofenceLongitude = geofenceLongitude,
             geofenceRadiusMeters = geofenceRadiusMeters,
             action = primaryAction,
+            flow = flow,
             actions = actions,
             actionDelays = actionDelays,
             cooldownMinutes = cooldownMinutes,
+            label = label.trim().take(Automation.MAX_LABEL_LENGTH),
             flipScreenOffDetection = flipScreenOffDetection,
             createdAt = System.currentTimeMillis(),
         )
-        executionStateMutex.withLock {
+        withStateLock {
         editRules { prefs ->
             migrateHistory(prefs)
             val current = loadRulesForWrite(prefs) ?: emptyList()
@@ -626,7 +690,7 @@ class AutomationRepository(private val context: Context) {
         var clone: Automation? = null
         var createdCloneTtsFile: java.io.File? = null
         try {
-            executionStateMutex.withLock {
+            withStateLock {
             editRules { prefs ->
                 migrateHistory(prefs)
                 val current = loadRulesForWrite(prefs) ?: return@editRules
@@ -687,7 +751,7 @@ class AutomationRepository(private val context: Context) {
     }
 
     suspend fun update(rule: Automation) {
-        executionStateMutex.withLock {
+        withStateLock {
         editRules { prefs ->
             migrateHistory(prefs)
             val current = loadRulesForWrite(prefs) ?: emptyList()
@@ -726,7 +790,7 @@ class AutomationRepository(private val context: Context) {
         at: Long = System.currentTimeMillis(),
     ): ExecutionReservation? {
         var reservation: ExecutionReservation? = null
-        executionStateMutex.withLock {
+        withStateLock {
         editRules(failSilently = true) { prefs ->
             val current = loadRulesForWrite(prefs) ?: return@editRules
             val index = current.indexOfFirst { it.id == id }
@@ -763,7 +827,7 @@ class AutomationRepository(private val context: Context) {
 
     /** Releases a reservation only when its exact durable lease token still owns the rule. */
     suspend fun releaseExecutionReservation(reservation: ExecutionReservation, successful: Boolean) {
-        executionStateMutex.withLock {
+        withStateLock {
         editRules(failSilently = true) { prefs ->
             val current = loadRulesForWrite(prefs) ?: return@editRules
             val updated = current.map { stored ->
@@ -789,7 +853,7 @@ class AutomationRepository(private val context: Context) {
         at: Long = System.currentTimeMillis(),
     ): Boolean {
         var renewed = false
-        executionStateMutex.withLock {
+        withStateLock {
         editRules(failSilently = true) { prefs ->
             val current = loadRulesForWrite(prefs) ?: return@editRules
             val updated = current.map { stored ->
@@ -818,7 +882,7 @@ class AutomationRepository(private val context: Context) {
             ?: false
 
     suspend fun setEnabled(id: String, enabled: Boolean) {
-        executionStateMutex.withLock {
+        withStateLock {
         editRules { prefs ->
             migrateHistory(prefs)
             val current = loadRulesForWrite(prefs) ?: return@editRules
@@ -838,7 +902,7 @@ class AutomationRepository(private val context: Context) {
     }
 
     suspend fun delete(id: String) {
-        executionStateMutex.withLock {
+        withStateLock {
         editRules { prefs ->
             migrateHistory(prefs)
             val current = loadRulesForWrite(prefs) ?: return@editRules
@@ -852,7 +916,7 @@ class AutomationRepository(private val context: Context) {
 
     suspend fun deleteMany(ids: Set<String>) {
         if (ids.isEmpty()) return
-        executionStateMutex.withLock {
+        withStateLock {
         editRules { prefs ->
             migrateHistory(prefs)
             val current = loadRulesForWrite(prefs) ?: return@editRules
@@ -871,10 +935,11 @@ class AutomationRepository(private val context: Context) {
         com.flowpilot.app.data.backup.ImportValidator.validate(imported)
         if (imported.isEmpty()) return ImportResult(0, 0)
         var missingTtsCount = 0
+        var persistedRules: List<Automation> = emptyList()
         val createdTtsFiles = mutableListOf<java.io.File>()
         val tts = com.flowpilot.app.actions.TtsManager(context)
         fun remapTts(rule: Automation, id: String): String {
-            val hasSpeech = com.flowpilot.app.data.model.ActionType.SPEAK_TEXT in rule.effectiveActions
+            val hasSpeech = com.flowpilot.app.data.model.ActionType.SPEAK_TEXT in (rule.effectiveActions + rule.flow?.elseActions.orEmpty())
             if (rule.ttsText.isNotBlank()) {
                 // Dynamic rules synthesize on demand; imported audio is never copied.
                 return ""
@@ -900,12 +965,15 @@ class AutomationRepository(private val context: Context) {
             return name
         }
         try {
-        executionStateMutex.withLock {
+        withStateLock {
         editRules { prefs ->
             migrateHistory(prefs)
             val current = loadRulesForWrite(prefs) ?: emptyList()
             val finalRules = when (strategy) {
                 com.flowpilot.app.data.backup.ImportStrategy.MERGE -> {
+                    require(current.size + imported.size <= com.flowpilot.app.data.backup.ImportValidator.MAX_RULES) {
+                        "Too many automations"
+                    }
                     val remapped = imported.map { rule ->
                         val id = UUID.randomUUID().toString()
                         revokePendingExecution(rule.normalizeTriggerStorage().copy(
@@ -914,10 +982,11 @@ class AutomationRepository(private val context: Context) {
                             createdAt = System.currentTimeMillis(),
                             name = rule.normalizedName,
                             executionRevision = nextExecutionRevision(prefs),
-                        )).withEncryptedSecrets()
+                        ))
                     }
+                    persistedRules = remapped
                     requireUniqueIds(current + remapped)
-                    current.map { it.withEncryptedSecrets() } + remapped
+                    current.map { it.withEncryptedSecrets() } + remapped.map { it.withEncryptedSecrets() }
                 }
                 com.flowpilot.app.data.backup.ImportStrategy.REPLACE_ALL -> {
                     val remapped = imported.map { rule ->
@@ -927,10 +996,11 @@ class AutomationRepository(private val context: Context) {
                             ttsAudioFileName = remapTts(rule, id),
                             name = rule.normalizedName,
                             executionRevision = nextExecutionRevision(prefs),
-                        )).withEncryptedSecrets()
+                        ))
                     }
+                    persistedRules = remapped
                     requireUniqueIds(remapped)
-                    remapped
+                    remapped.map { it.withEncryptedSecrets() }
                 }
             }
             prefs[key] = json.encodeToString(listSerializer, finalRules)
@@ -942,12 +1012,12 @@ class AutomationRepository(private val context: Context) {
         }
         cleanupOrphanTtsFiles()
         notifyWidgets()
-        return ImportResult(imported.size, missingTtsCount)
+        return ImportResult(imported.size, missingTtsCount, persistedRules)
     }
 
     suspend fun replaceAll(rules: List<Automation>) {
         requireUniqueIds(rules)
-        executionStateMutex.withLock {
+        withStateLock {
         editRules { prefs ->
             migrateHistory(prefs)
             backupUnreadableRules(prefs)
@@ -1048,12 +1118,27 @@ class AutomationRepository(private val context: Context) {
     private fun recoverDuplicateIds(rules: List<Automation>): List<Automation> =
         rules.distinctBy { it.id }
 
+    /**
+     * Holds the execution state lock. An action dispatched under the lock may itself change rules
+     * (SET_RULE_ENABLED, CREATE_RULE), so a nested call in the same coroutine must not lock again.
+     */
+    private suspend fun <T> withStateLock(block: suspend () -> T): T =
+        if (currentCoroutineContext()[StateLockHeld] != null) {
+            block()
+        } else {
+            executionStateMutex.withLock { withContext(StateLockHeld) { block() } }
+        }
+
+    private object StateLockHeld : CoroutineContext.Element, CoroutineContext.Key<StateLockHeld> {
+        override val key: CoroutineContext.Key<*> get() = this
+    }
+
     /** Dispatches a confirmed saved rule only while its exact revision remains enabled. */
     suspend fun <T> dispatchSavedRuleIfAuthorized(
         id: String,
         revision: Long,
         block: suspend () -> T,
-    ): T? = executionStateMutex.withLock {
+    ): T? = withStateLock {
         val stored = rawDataStore.data.first()[key]
             ?.let(::safeDecode)
             ?.firstOrNull { it.id == id }
@@ -1064,7 +1149,7 @@ class AutomationRepository(private val context: Context) {
     suspend fun <T> dispatchIfAuthorized(
         reservation: ExecutionReservation,
         block: suspend () -> T,
-    ): T? = executionStateMutex.withLock {
+    ): T? = withStateLock {
         val stored = rawDataStore.data.first()[key]
             ?.let(::safeDecode)
             ?.firstOrNull { it.id == reservation.rule.id }

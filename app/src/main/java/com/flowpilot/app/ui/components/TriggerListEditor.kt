@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -61,6 +62,31 @@ fun TriggerListEditor(items: List<TriggerDefinition>, validationRequest: Int = 0
             }
         }
     }
+    if (items.isEmpty()) {
+        if (pickingType) TriggerPicker(null, { event ->
+            selected = 0
+            onChange(listOf(Automation(id = "", name = "", createdAt = 0, triggerEvent = event).legacyTriggerDefinition()))
+            pickingType = false
+        }) { pickingType = false }
+        val target = remember { BringIntoViewRequester() }
+        OutlinedButton(onClick = { pickingType = true }, modifier = Modifier.fillMaxWidth().bringIntoViewRequester(target),
+            shape = RoundedCornerShape(16.dp)) {
+            Icon(Icons.Default.Add, null)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.trigger_add))
+        }
+        if (validationRequest > 0) {
+            val message = stringResource(R.string.trigger_required)
+            val view = LocalView.current
+            Text(message, color = MaterialTheme.colorScheme.error)
+            LaunchedEffect(validationRequest) {
+                withFrameNanos { }
+                target.bringIntoView()
+                view.announceForAccessibility(message)
+            }
+        }
+        return
+    }
     val index = selected.coerceIn(items.indices)
     LaunchedEffect(index, items[index].isValidTriggerDefinition(), pendingValidation) {
         val request = pendingValidation
@@ -73,17 +99,19 @@ fun TriggerListEditor(items: List<TriggerDefinition>, validationRequest: Int = 0
     fun update(updated: Automation) {
         onChange(items.mapIndexed { i, old -> if (i == index) updated.legacyTriggerDefinition() else old })
     }
-    if (pickingType) TriggerPicker(view.triggerEvent, { event ->
+    if (pickingType) TriggerPicker(if (adding) null else view.triggerEvent, { event ->
         val definition = base.copy(triggerEvent = event).legacyTriggerDefinition()
         if (adding) { onChange(items + definition); selected = items.size }
         else onChange(items.mapIndexed { i, old -> if (i == index) definition else old })
         pickingType = false
     }) { pickingType = false }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(stringResource(R.string.triggers_any_summary), style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (items.size > 1) {
+            Text(stringResource(R.string.triggers_any_summary), style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items.forEachIndexed { i, definition ->
+            if (items.size > 1) items.forEachIndexed { i, definition ->
                 TriggerSummaryCard(
                     index = i,
                     definition = definition,
@@ -102,9 +130,15 @@ fun TriggerListEditor(items: List<TriggerDefinition>, validationRequest: Int = 0
                 )
             }
         }
-        OutlinedButton(enabled = items.size < TriggerDefinitions.MAX_TRIGGERS,
-            onClick = { adding = true; pickingType = true }) {
-            Icon(Icons.Default.Add, null); Text(stringResource(R.string.trigger_add))
+        OutlinedButton(
+            enabled = items.size < TriggerDefinitions.MAX_TRIGGERS,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            onClick = { adding = true; pickingType = true },
+        ) {
+            Icon(Icons.Default.Add, null)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.trigger_add))
         }
         if (showValidation && !items[index].isValidTriggerDefinition()) {
             val message = when (items[index].event) {
@@ -145,7 +179,8 @@ fun TriggerListEditor(items: List<TriggerDefinition>, validationRequest: Int = 0
                     Modifier.border(1.dp, MaterialTheme.colorScheme.error, RoundedCornerShape(16.dp)).padding(4.dp)
                 } else Modifier,
             ) {
-                TriggerDefinitionEditor(view, onChangeType = { adding = false; pickingType = true }, onUpdate = ::update)
+                TriggerDefinitionEditor(view, onChangeType = { adding = false; pickingType = true }, onUpdate = ::update,
+                    onRemove = if (items.size == 1) ({ pendingRemoval = 0 }) else null)
             }
         }
     }
@@ -191,6 +226,7 @@ private fun TriggerSummaryCard(
     Card(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
             .selectable(selected = selected, onClick = onSelect, role = Role.RadioButton),
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(
@@ -236,13 +272,16 @@ private fun TriggerSummaryCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Text(
-                        definition.event.localizedLabel(),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    // The selected trigger's title is shown once, by the editor card below.
+                    if (!selected) {
+                        Text(
+                            definition.event.localizedLabel(),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 if (selected) {
                     Icon(
@@ -305,7 +344,7 @@ private fun TriggerSummaryAction(
 private enum class ScheduleTimeTarget { FIXED, WINDOW_START, WINDOW_END }
 
 @Composable
-private fun TriggerDefinitionEditor(view: Automation, onChangeType: () -> Unit, onUpdate: (Automation) -> Unit) {
+private fun TriggerDefinitionEditor(view: Automation, onChangeType: () -> Unit, onUpdate: (Automation) -> Unit, onRemove: (() -> Unit)?) {
     val context = LocalContext.current
     var appPicker by remember { mutableStateOf(false) }
     var notificationPicker by remember { mutableStateOf(false) }
@@ -354,7 +393,8 @@ private fun TriggerDefinitionEditor(view: Automation, onChangeType: () -> Unit, 
         }
     }
     TriggerCardItem(
-        event = view.triggerEvent, onChangeTrigger = onChangeType,
+        event = view.triggerEvent, onChangeTrigger = onChangeType, onRemove = onRemove,
+        stateValue = view.stateValue, onStateValue = { onUpdate(view.copy(stateValue = it)) },
         pkg = view.appPackage, appName = view.appName, onOpenAppPicker = { appPicker = true },
         scheduledMinute = view.scheduledMinute, scheduledDays = view.scheduledDays,
         onOpenTimePicker = { activeTimePicker = ScheduleTimeTarget.FIXED }, onDaysChange = { onUpdate(view.copy(scheduledDays = it)) },
@@ -389,6 +429,13 @@ private fun TriggerDefinitionEditor(view: Automation, onChangeType: () -> Unit, 
         geofenceName = view.geofenceName, onGeofenceNameChange = { onUpdate(view.copy(geofenceName = it)) },
         geofenceLatitude = view.geofenceLatitude, onGeofenceLatitudeChange = { onUpdate(view.copy(geofenceLatitude = it)) },
         geofenceLongitude = view.geofenceLongitude, onGeofenceLongitudeChange = { onUpdate(view.copy(geofenceLongitude = it)) },
+        onGeofencePointChange = { lat, lon, label ->
+            latestUpdate(latestView.copy(
+                geofenceName = label,
+                geofenceLatitude = lat,
+                geofenceLongitude = lon,
+            ))
+        },
         geofenceRadiusMeters = view.geofenceRadiusMeters, onGeofenceRadiusChange = { onUpdate(view.copy(geofenceRadiusMeters = it)) },
     )
 }

@@ -12,19 +12,27 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Deselect
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
@@ -72,7 +80,7 @@ fun HomeScreen(
     showConflictWarning: Boolean = true,
     create: () -> Unit,
     createWithPreset: (AutomationPreset) -> Unit = {},
-    permissions: () -> Unit,
+    permissions: (Automation) -> Unit,
     settings: () -> Unit,
     bottomBar: @Composable () -> Unit,
 ) {
@@ -90,6 +98,8 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     var selectedRuleIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var labelFilter by remember { mutableStateOf<String?>(null) }
     var showPresetsSheet by remember { mutableStateOf(false) }
     var pendingShare by remember { mutableStateOf<List<Automation>?>(null) }
     var pendingEnable by remember { mutableStateOf<Automation?>(null) }
@@ -161,6 +171,9 @@ fun HomeScreen(
                     Text(
                         if (isSelectionMode) stringResource(R.string.selected_count, selectedRuleIds.size) else stringResource(R.string.nav_home),
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
                 },
                 navigationIcon = {
@@ -174,10 +187,43 @@ fun HomeScreen(
                 },
                 actions = {
                     if (isSelectionMode) {
-                        TextButton({
-                            selectedRuleIds = if (selectedRuleIds.size == rules.size) emptySet() else rules.map { it.rule.id }.toSet()
+                        val allSelected = selectedRuleIds.size == rules.size
+                        IconButton({
+                            selectedRuleIds = if (allSelected) emptySet() else rules.map { it.rule.id }.toSet()
                         }) {
-                            Text(if (selectedRuleIds.size == rules.size) stringResource(R.string.btn_deselect_all) else stringResource(R.string.btn_select_all))
+                            Icon(
+                                if (allSelected) Icons.Default.Deselect else Icons.Default.SelectAll,
+                                stringResource(if (allSelected) R.string.btn_deselect_all else R.string.btn_select_all),
+                            )
+                        }
+                        IconButton({
+                            val ids = selectedRuleIds
+                            ids.forEach { vm.setEnabled(it, false) }
+                            selectedRuleIds = emptySet()
+                        }) {
+                            Icon(Icons.Default.Pause, stringResource(R.string.btn_disable_selected))
+                        }
+                        IconButton({
+                            val all = rules.map { it.rule }
+                            val targets = all.filter { it.id in selectedRuleIds && !it.enabled }
+                            var enabledCount = 0
+                            var skipped = 0
+                            targets.forEach { rule ->
+                                if (AutomationConflictAnalyzer.analyze(rule.copy(enabled = true), all).isEmpty()) {
+                                    vm.setEnabled(rule.id, true)
+                                    enabledCount++
+                                } else {
+                                    skipped++
+                                }
+                            }
+                            selectedRuleIds = emptySet()
+                            if (skipped > 0) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(context.getString(R.string.bulk_enable_skipped, enabledCount, skipped))
+                                }
+                            }
+                        }) {
+                            Icon(Icons.Default.PlayArrow, stringResource(R.string.btn_enable_selected))
                         }
                         IconButton({
                             val selected = rules.filter { it.rule.id in selectedRuleIds }.map { it.rule }
@@ -188,13 +234,13 @@ fun HomeScreen(
                         IconButton({ showDeleteConfirmDialog = true }) {
                             Icon(Icons.Default.Delete, stringResource(R.string.btn_delete_selected), tint = MaterialTheme.colorScheme.error)
                         }
-                    } else {
+                    } else if (rules.isNotEmpty()) {
                         IconButton(
                             modifier = Modifier.tutorialAnchor("home_presets"),
                             onClick = { showPresetsSheet = true },
                         ) {
                             Icon(
-                                Icons.Default.AutoAwesome,
+                                Icons.Default.GridView,
                                 contentDescription = stringResource(R.string.home_explore_presets),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -315,12 +361,48 @@ fun HomeScreen(
                     onExplorePresets = { showPresetsSheet = true },
                 )
             } else {
+                if (rules.size >= 4 && !isSelectionMode) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        placeholder = { Text(stringResource(R.string.home_search_hint)) },
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton({ searchQuery = "" }) {
+                                    Icon(Icons.Default.Close, stringResource(R.string.btn_clear_search))
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                    )
+                }
+                val labels = rules.map { it.rule.label }.filter { it.isNotBlank() }.distinct().sorted()
+                val activeLabel = labelFilter?.takeIf { it in labels }
+                if (labels.isNotEmpty() && !isSelectionMode) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(bottom = 12.dp),
+                    ) {
+                        item {
+                            FilterChip(selected = activeLabel == null, onClick = { labelFilter = null }, label = { Text(stringResource(R.string.home_filter_all)) })
+                        }
+                        items(labels) { l ->
+                            FilterChip(selected = activeLabel == l, onClick = { labelFilter = if (activeLabel == l) null else l }, label = { Text(l) })
+                        }
+                    }
+                }
+                val labelRules = if (activeLabel == null) rules else rules.filter { it.rule.label == activeLabel }
+                val visibleRules = if (searchQuery.isBlank() || rules.size < 4) labelRules
+                else labelRules.filter { it.rule.name.contains(searchQuery.trim(), ignoreCase = true) }
                 LazyColumn(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 80.dp),
+                    contentPadding = PaddingValues(bottom = 112.dp),
                 ) {
-                    items(rules, key = { it.rule.id }) { item ->
+                    items(visibleRules, key = { it.rule.id }) { item ->
                         val isSelected = item.rule.id in selectedRuleIds
                         val copyName = stringResource(R.string.rule_copy_name, item.rule.name)
                         RuleCard(
@@ -361,7 +443,7 @@ fun HomeScreen(
                                     }
                                 }
                             },
-                            onPermission = permissions,
+                            onPermission = { permissions(item.rule) },
                         )
                     }
                 }
@@ -398,7 +480,7 @@ private fun EmptyState(
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                Icons.Default.AutoAwesome,
+                Icons.Default.Bolt,
                 contentDescription = null,
                 modifier = Modifier.size(36.dp),
                 tint = MaterialTheme.colorScheme.primary,
@@ -431,10 +513,11 @@ private fun EmptyState(
         Spacer(Modifier.height(10.dp))
         OutlinedButton(
             onClick = onExplorePresets,
+            modifier = Modifier.tutorialAnchor("home_presets"),
             shape = RoundedCornerShape(16.dp),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
         ) {
-            Icon(Icons.Default.AutoAwesome, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(Icons.Default.GridView, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.home_explore_presets), fontWeight = FontWeight.SemiBold)
         }
@@ -483,6 +566,7 @@ private fun RuleCard(
                 color = borderColor,
                 shape = RoundedCornerShape(20.dp),
             )
+            .clip(RoundedCornerShape(20.dp))
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick,

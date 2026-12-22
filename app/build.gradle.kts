@@ -13,8 +13,8 @@ android {
         applicationId = "com.flowpilot.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "2.3.0"
+        versionCode = 11
+        versionName = "2.5.0"
     }
 
     signingConfigs {

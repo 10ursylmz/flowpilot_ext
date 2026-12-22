@@ -126,7 +126,17 @@ enum class ActionType(val label: String, val category: ActionCategory, val requi
     LOCK_SCREEN("Lock screen", ActionCategory.DISPLAY, CapabilityRequirement.SHIZUKU),
     FORCE_STOP_APP("Force stop app", ActionCategory.APPS_LINKS, CapabilityRequirement.SHIZUKU),
     LOCATION_ON("Turn Location on", ActionCategory.CONNECTIVITY, CapabilityRequirement.SHIZUKU),
-    LOCATION_OFF("Turn Location off", ActionCategory.CONNECTIVITY, CapabilityRequirement.SHIZUKU);
+    LOCATION_OFF("Turn Location off", ActionCategory.CONNECTIVITY, CapabilityRequirement.SHIZUKU),
+    SCREEN_TIMEOUT_15S("Screen timeout 15 seconds", ActionCategory.DISPLAY, CapabilityRequirement.WRITE_SETTINGS),
+    SCREEN_TIMEOUT_30S("Screen timeout 30 seconds", ActionCategory.DISPLAY, CapabilityRequirement.WRITE_SETTINGS),
+    SCREEN_TIMEOUT_1M("Screen timeout 1 minute", ActionCategory.DISPLAY, CapabilityRequirement.WRITE_SETTINGS),
+    SCREEN_TIMEOUT_5M("Screen timeout 5 minutes", ActionCategory.DISPLAY, CapabilityRequirement.WRITE_SETTINGS),
+    SCREEN_TIMEOUT_10M("Screen timeout 10 minutes", ActionCategory.DISPLAY, CapabilityRequirement.WRITE_SETTINGS),
+    TAKE_SCREENSHOT("Take screenshot", ActionCategory.DISPLAY, CapabilityRequirement.SHIZUKU),
+    /** JSON-command only: sets a persistent variable. */
+    SET_VARIABLE("Set variable", ActionCategory.APPS_LINKS, CapabilityRequirement.NONE),
+    /** JSON-command only: enables or disables another rule by name. */
+    SET_RULE_ENABLED("Enable or disable rule", ActionCategory.APPS_LINKS, CapabilityRequirement.NONE);
 
     companion object {
         fun fromId(id: String): ActionType? = entries.firstOrNull { it.name == id }
@@ -180,11 +190,64 @@ enum class ConditionType(val label: String) {
     DND_ON("Do Not Disturb is on"),
     RINGER_MODE("Ringer mode is"),
     AIRPLANE_MODE_ON("Airplane mode is on"),
+    MOBILE_DATA_ON("Mobile data is on"),
+    WIFI_ENABLED("Wi-Fi is turned on"),
+    LOCATION_ON("Location is on"),
+    CHARGER_TYPE("Charger type is"),
+    BATTERY_TEMPERATURE_ABOVE("Battery temperature above"),
+    VARIABLE_EQUALS("Variable equals"),
+    APP_IN_FOREGROUND("App in foreground"),
+    HOTSPOT_ON("Hotspot is on"),
+    HOTSPOT_OFF("Hotspot is off"),
+    BLUETOOTH_ON("Bluetooth is on"),
+    BLUETOOTH_OFF("Bluetooth is off"),
+    NFC_ON("NFC is on"),
+    NFC_OFF("NFC is off"),
+    BATTERY_SAVER_ON("Battery saver is on"),
+    BATTERY_SAVER_OFF("Battery saver is off"),
+    DARK_THEME_ON("Dark theme is on"),
+    DARK_THEME_OFF("Dark theme is off"),
+    AUTO_ROTATE_ON("Auto-rotate is on"),
+    AUTO_ROTATE_OFF("Auto-rotate is off"),
+    AUTO_BRIGHTNESS_ON("Auto-brightness is on"),
+    AUTO_BRIGHTNESS_OFF("Auto-brightness is off"),
+    TORCH_ON("Flashlight is on"),
+    TORCH_OFF("Flashlight is off"),
+    MEDIA_VOLUME("Media volume"),
+    NOTIFICATION_VOLUME("Notification volume"),
+    ALARM_VOLUME("Alarm volume"),
+    SCREEN_BRIGHTNESS("Screen brightness"),
+    SCREEN_TIMEOUT("Screen timeout"),
+    WIFI_DISABLED("Wi-Fi is off"),
+    BLUETOOTH_DEVICE_DISCONNECTED("Bluetooth device disconnected"),
+    HEADSET_DISCONNECTED("Headset disconnected"),
+    DND_OFF("Do Not Disturb is off"),
+    AIRPLANE_MODE_OFF("Airplane mode is off"),
+    LOCATION_OFF("Location is off"),
+    MOBILE_DATA_OFF("Mobile data is off"),
+    APP_NOT_IN_FOREGROUND("App is in the background or closed"),
+    DEVICE_UNLOCKED("Device is unlocked"),
+    DEVICE_LOCKED("Device is locked"),
+    LIGHT_BELOW("Ambient light below"),
+    LIGHT_ABOVE("Ambient light above"),
+    FACE_UP("Device face up"),
+    FACE_DOWN("Device face down"),
+    CALL_RINGING("Phone is ringing"),
+    CALL_ACTIVE("Call in progress"),
+    CALL_IDLE("No active call"),
+    MEDIA_PLAYING("Media is playing"),
+    MEDIA_PAUSED("Media is paused"),
+    INSIDE_AREA("Inside a location area"),
+    OUTSIDE_AREA("Outside a location area"),
 }
 
 /** Ringer mode a [ConditionType.RINGER_MODE] condition compares against. */
 @Serializable
 enum class RingerModeCondition { NORMAL, VIBRATE, SILENT }
+
+/** Plug source a [ConditionType.CHARGER_TYPE] condition compares against. */
+@Serializable
+enum class ChargerTypeCondition { AC, USB, WIRELESS }
 
 @Serializable
 data class RuleCondition(
@@ -200,6 +263,24 @@ data class RuleCondition(
     val bluetoothDeviceName: String = "",
     /** Expected ringer mode for [ConditionType.RINGER_MODE]. */
     val ringerMode: RingerModeCondition = RingerModeCondition.NORMAL,
+    /** Expected plug source for [ConditionType.CHARGER_TYPE]. */
+    val chargerType: ChargerTypeCondition = ChargerTypeCondition.AC,
+    /** Threshold in degrees Celsius for [ConditionType.BATTERY_TEMPERATURE_ABOVE]. */
+    val temperatureC: Int = 40,
+    /** Variable name and expected value for [ConditionType.VARIABLE_EQUALS]. */
+    val variableName: String = "",
+    val variableValue: String = "",
+    /** Package and cached label for [ConditionType.APP_IN_FOREGROUND]. */
+    val appPackage: String = "",
+    val appName: String = "",
+    val lightLux: Int = 100,
+    val areaLatitude: Double = 0.0,
+    val areaLongitude: Double = 0.0,
+    val areaRadius: Int = 150,
+    val areaName: String = "",
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val stateValue: Int = 30,
 )
 
 @Serializable
@@ -281,6 +362,36 @@ enum class TriggerEvent(val label: String, val category: TriggerCategory) {
     SCREEN_ON("Screen turned on", TriggerCategory.DISPLAY),
     SCREEN_OFF("Screen turned off", TriggerCategory.DISPLAY),
     TIME_SCHEDULE("At scheduled time", TriggerCategory.TIME),
+    WIFI_ENABLED("Wi-Fi turned on", TriggerCategory.NETWORK),
+    HOTSPOT_ON("Hotspot turned on", TriggerCategory.NETWORK),
+    HOTSPOT_OFF("Hotspot turned off", TriggerCategory.NETWORK),
+    BLUETOOTH_ON("Bluetooth turned on", TriggerCategory.BLUETOOTH),
+    BLUETOOTH_OFF("Bluetooth turned off", TriggerCategory.BLUETOOTH),
+    NFC_ON("NFC turned on", TriggerCategory.NFC_TAG),
+    NFC_OFF("NFC turned off", TriggerCategory.NFC_TAG),
+    BATTERY_SAVER_ON("Battery saver turned on", TriggerCategory.POWER),
+    BATTERY_SAVER_OFF("Battery saver turned off", TriggerCategory.POWER),
+    DARK_THEME_ON("Dark theme turned on", TriggerCategory.DISPLAY),
+    DARK_THEME_OFF("Dark theme turned off", TriggerCategory.DISPLAY),
+    AUTO_ROTATE_ON("Auto-rotate turned on", TriggerCategory.DISPLAY),
+    AUTO_ROTATE_OFF("Auto-rotate turned off", TriggerCategory.DISPLAY),
+    AUTO_BRIGHTNESS_ON("Auto-brightness turned on", TriggerCategory.DISPLAY),
+    AUTO_BRIGHTNESS_OFF("Auto-brightness turned off", TriggerCategory.DISPLAY),
+    TORCH_ON("Flashlight turned on", TriggerCategory.DISPLAY),
+    TORCH_OFF("Flashlight turned off", TriggerCategory.DISPLAY),
+    AIRPLANE_MODE_ON("Airplane mode turned on", TriggerCategory.NETWORK),
+    AIRPLANE_MODE_OFF("Airplane mode turned off", TriggerCategory.NETWORK),
+    MOBILE_DATA_ON("Mobile data turned on", TriggerCategory.NETWORK),
+    MOBILE_DATA_OFF("Mobile data turned off", TriggerCategory.NETWORK),
+    LOCATION_ON("Location turned on", TriggerCategory.LOCATION),
+    LOCATION_OFF("Location turned off", TriggerCategory.LOCATION),
+    DEVICE_LOCKED("Device locked", TriggerCategory.DISPLAY),
+    MEDIA_VOLUME("Media volume", TriggerCategory.AUDIO),
+    NOTIFICATION_VOLUME("Notification volume", TriggerCategory.SOUND),
+    ALARM_VOLUME("Alarm volume", TriggerCategory.SOUND),
+    SCREEN_BRIGHTNESS("Screen brightness", TriggerCategory.DISPLAY),
+    SCREEN_TIMEOUT("Screen timeout", TriggerCategory.DISPLAY),
+    WIFI_DISABLED("Wi-Fi turned off", TriggerCategory.NETWORK),
     WIFI_CONNECTED("Connected to Wi-Fi", TriggerCategory.NETWORK),
     WIFI_DISCONNECTED("Disconnected from Wi-Fi", TriggerCategory.NETWORK),
     BLUETOOTH_CONNECTED("Bluetooth device connected", TriggerCategory.BLUETOOTH),
@@ -340,9 +451,21 @@ enum class SmsMatchMode(val label: String) {
  * @property lastTriggeredAt epoch millis, 0 if never
  */
 @Serializable
+data class RuleFlow(
+    val waitMinutes: Int = 0,
+    val branch: ConditionNode.Group? = null,
+    val elseActions: List<ActionType> = emptyList(),
+    val holdMinutes: List<Int> = emptyList(),
+    val restart: Boolean = false,
+)
+
+@Serializable
 data class Automation(
     val id: String,
     val name: String,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val flow: RuleFlow? = null,
     val enabled: Boolean = true,
     val triggerEvent: TriggerEvent = TriggerEvent.APP_OPENED,
     /** Non-null versioned OR list supersedes every legacy trigger field. */
@@ -403,6 +526,7 @@ data class Automation(
     val soundUri: String = "",
     val soundName: String = "",
     val soundDurationMs: Int = 3_000,
+    val soundStopOnUnlock: Boolean = false,
     val launchPackage: String = "",
     val launchAppName: String = "",
     val url: String = "",
@@ -453,6 +577,8 @@ data class Automation(
     val actionDelays: List<Int> = emptyList(),
     /** Cooldown duration in minutes (0 means disabled, stored values clamp to 1440). Blocks automatic trigger evaluation when (now - lastTriggeredAt) < cooldown. */
     val cooldownMinutes: Int = 0,
+    /** Optional free-text group label used by the home list filter; blank means unlabeled. */
+    val label: String = "",
     /** Increments for each saved rule change, invalidating pending executions from older snapshots. */
     val executionRevision: Long = 0L,
     /** Durable automatic-execution lease; never contains action or webhook data. */
@@ -485,6 +611,9 @@ data class Automation(
     val geofenceRadiusMeters: Int = 150,
     val createdAt: Long,
     val lastTriggeredAt: Long = 0L,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val stateValue: Int = 30,
 ) {
     /** Legacy SMS-generated names exposed sender filters; keep custom names unchanged. */
     val normalizedName: String
@@ -585,6 +714,8 @@ data class Automation(
     )
 
     companion object {
+        const val MAX_LABEL_LENGTH = 40
+
         /** Softest usable shake force handed to the detector. */
         const val MIN_SHAKE_THRESHOLD = 6f
         /** Firmest shake force; higher values are unreachable by hand. */

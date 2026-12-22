@@ -372,6 +372,9 @@ class AutomationEngine(
 ) {
 
     private val appContext = context.applicationContext
+    private val deviceReader = DeviceSettingsReader(appContext)
+    private val deviceTransitions = DeviceTransitions()
+    private val radioTracker = WifiRadioTracker(appContext)
     private val repository = AutomationRepository(appContext)
     private val dispatcher = ActionDispatcher.get(appContext)
     private val mediaEvents = Channel<MediaSessionEvent>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -379,6 +382,7 @@ class AutomationEngine(
     private var mediaEventSequence = 0L
     private val conditionStateReader = ConditionStateReader(appContext)
     @Volatile private var conditionDemand = ConditionStateDemand()
+    private val revertProcessor = RevertProcessor(appContext)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var job: Job? = null
@@ -470,6 +474,8 @@ class AutomationEngine(
                             pollStep("screen") { pollScreenEvents(liveState) },
                             pollStep("shake") { pollShakeEvents(liveState) },
                             pollStep("light") { pollLightTransitions(liveState) },
+                            pollStep("deviceSettings") { pollSettings(liveState) },
+                            pollStep("wifiRadio") { pollRadio(liveState) },
                             pollStep("wifi") { pollWifiTransitions(liveState) },
                             pollStep("bluetooth") { pollBluetoothTransitions(liveState) },
                             pollStep("headset") { pollHeadsetEvents(liveState) },
@@ -481,6 +487,8 @@ class AutomationEngine(
                             pollStep("sms") { pollSmsEvents(liveState) },
                             pollStep("geofence") { pollGeofenceEvents(liveState) },
                             pollStep("schedule") { pollSchedules(liveState) },
+                            pollStep("pendingFlows") { pollPendingFlows() },
+                            pollStep("revert") { revertProcessor.runDue() },
                         ),
                         failures = pollFailures,
                         onFailure = ::handlePollFailure,
@@ -508,9 +516,11 @@ class AutomationEngine(
     }
 
     private fun stopTrackers(teardownGeofences: Boolean = false) {
+        deviceReader.watch(emptySet())
+        deviceTransitions.reset()
         listOf<() -> Unit>(
             chargerTracker::stop, batteryTracker::stop, screenTracker::stop,
-            wifiTracker::stop, bluetoothTracker::stop, headsetTracker::stop, callTracker::stop,
+            radioTracker::stop, wifiTracker::stop, bluetoothTracker::stop, headsetTracker::stop, callTracker::stop,
             flipTracker::stop, shakeTracker::stop, lightTracker::stop,
             mediaTracker::stop, ringerTracker::stop, dndTracker::stop,
         ).forEach { stop ->
@@ -534,19 +544,21 @@ class AutomationEngine(
         if (demand.needsRinger) ringerTracker.start() else ringerTracker.stop()
         if (demand.needsDnd) dndTracker.start() else dndTracker.stop()
         if (demand.needsScreen) screenTracker.start() else screenTracker.stop()
+        if (demand.needs(TriggerEvent.WIFI_ENABLED, TriggerEvent.WIFI_DISABLED)) radioTracker.start() else radioTracker.stop()
         if (demand.needsWifi) wifiTracker.start() else wifiTracker.stop()
         conditionDemand = ConditionStateDemand.from(rules)
+        deviceReader.watch(conditionDemand.settings)
         if (demand.needs(TriggerEvent.BLUETOOTH_CONNECTED, TriggerEvent.BLUETOOTH_DISCONNECTED) || demand.needsBluetoothCondition) bluetoothTracker.start() else bluetoothTracker.stop()
         if (demand.needsHeadset) headsetTracker.start() else headsetTracker.stop()
-        if (demand.needs(TriggerEvent.CALL_RINGING, TriggerEvent.CALL_ANSWERED, TriggerEvent.CALL_OUTGOING, TriggerEvent.CALL_ENDED)) callTracker.start() else callTracker.stop()
-        if (demand.needsMedia) {
+        if (conditionDemand.calls || demand.needs(TriggerEvent.CALL_RINGING, TriggerEvent.CALL_ANSWERED, TriggerEvent.CALL_OUTGOING, TriggerEvent.CALL_ENDED)) callTracker.start() else callTracker.stop()
+        if (demand.needsMedia || conditionDemand.media) {
             if (!mediaTracker.start()) clearMediaEvents()
         } else {
             mediaTracker.stop()
             clearMediaEvents()
         }
         tracker.updatePackages(demand.appPackages)
-        if (demand.needs(TriggerEvent.NOTIFICATION_RECEIVED) || demand.needsMedia) {
+        if (demand.needs(TriggerEvent.NOTIFICATION_RECEIVED) || demand.needsMedia || conditionDemand.media) {
             FlowPilotNotificationListener.ensureBound(appContext)
         }
     }
@@ -560,10 +572,15 @@ class AutomationEngine(
         val connectedWifi = wifiTracker.getCurrentConnectedSsid()
 
         val base = LiveSystemState(
+            settings = if (conditionDemand.settings.isEmpty()) emptyMap() else deviceReader.read(conditionDemand.settings),
             batteryPercent = batteryPercent,
             isChargerConnected = isChargerConnected,
             isScreenOn = isScreenOn,
             connectedWifiSsid = connectedWifi,
+            phoneState = if (conditionDemand.calls) callTracker.currentState() else null,
+            playback = if (conditionDemand.media) mediaTracker.playbackCondition() else null,
+            lux = if (conditionDemand.light) lightTracker.reading() else null,
+            orientation = if (conditionDemand.flip) flipTracker.orientation() else null,
         )
         // Lazy: only fields used by an enabled rule's conditions are read.
         val demand = conditionDemand
@@ -768,6 +785,29 @@ class AutomationEngine(
         }
     }
 
+    private suspend fun pollSettings(liveState: LiveSystemState) {
+        if (!conditionDemand.hasSettingTriggers) {
+            deviceTransitions.reset()
+            return
+        }
+        val matches = deviceTransitions.update(repository.automations.first().triggerViews(), liveState)
+        if (matches.isNotEmpty()) {
+            executeAll(matches, liveState = liveState, eventContext = EventTemplateContext.live(liveState))
+        }
+    }
+
+    private suspend fun pollRadio(liveState: LiveSystemState) {
+        val changes = radioTracker.drain()
+        if (changes.isEmpty()) return
+        val rules = repository.automations.first()
+        for (enabled in changes) {
+            val state = liveState.copy(isWifiEnabled = enabled,
+                connectedWifiSsid = if (enabled) liveState.connectedWifiSsid else null)
+            val matches = RuleEvaluator.evaluateWifiRadio(rules, enabled, state)
+            if (matches.isNotEmpty()) executeAll(matches, liveState = state, eventContext = EventTemplateContext.live(state))
+        }
+    }
+
     private suspend fun pollWifiTransitions(liveState: LiveSystemState) {
         val transitions = wifiTracker.drainTransitions()
         if (transitions.isEmpty()) return
@@ -834,7 +874,7 @@ class AutomationEngine(
             it.enabled && (it.triggerEvent == TriggerEvent.DEVICE_FLIPPED_DOWN || it.triggerEvent == TriggerEvent.DEVICE_FLIPPED_UP)
         }
         flipTracker.updateListeningPolicy(
-            hasActiveRules = flipRules.isNotEmpty(),
+            hasActiveRules = flipRules.isNotEmpty() || conditionDemand.flip,
             anyAllowScreenOff = flipRules.any { it.flipScreenOffDetection },
             isScreenOn = liveState.isScreenOn != false,
         )
@@ -883,7 +923,7 @@ class AutomationEngine(
             it.enabled && (it.triggerEvent == TriggerEvent.LIGHT_BELOW || it.triggerEvent == TriggerEvent.LIGHT_ABOVE)
         }
         lightTracker.updateListeningPolicy(
-            hasActiveRules = hasLight,
+            hasActiveRules = hasLight || conditionDemand.light,
             isScreenOn = liveState.isScreenOn != false,
         )
     }
@@ -1083,8 +1123,30 @@ class AutomationEngine(
     ) {
         for (candidate in rules.distinctBy { it.id }) {
             if (!triggerDeduplicator.accept(candidate.id, candidate.executionRevision, candidate.triggerEvent, candidate.matchedTriggerIndex, eventId)) continue
+            val flow = candidate.flow
+            if (flow != null && flow.waitMinutes > 0) {
+                suspend fun enqueue() = repository.enqueueFlow(candidate.id, candidate.executionRevision, System.currentTimeMillis() + flow.waitMinutes * 60_000L, flow.restart, candidate.matchedTriggerIndex)
+                if (eventAuthorization != null) AutomationService.executeIfEventAuthorized(eventAuthorization) { enqueue() }
+                else enqueue()
+                continue
+            }
             ruleExecutionLocks.getOrPut(candidate.id) { Mutex() }.withLock {
                 executeCandidate(candidate, eventContext, geofenceTransition, eventAuthorization)
+            }
+        }
+    }
+
+    private suspend fun pollPendingFlows() {
+        val now = System.currentTimeMillis()
+        if (!repository.hasDuePendingFlow(now)) return
+        val due = repository.consumeDueFlows(now)
+        for (entry in due) {
+            val candidate = repository.automations.first().triggerViews().firstOrNull { it.id == entry.id && it.executionRevision == entry.revision && it.enabled && it.matchedTriggerIndex == entry.triggerIndex } ?: continue
+            val activeScope = executionScope ?: continue
+            activeScope.launch {
+                ruleExecutionLocks.getOrPut(candidate.id) { Mutex() }.withLock {
+                    executeCandidate(candidate, TemplateContext(), null, null)
+                }
             }
         }
     }
@@ -1105,13 +1167,23 @@ class AutomationEngine(
                 val runStartedAt = System.currentTimeMillis()
                 var anySuccess = false
                 var cancelled = false
+                var noActionReason: String? = null
+                var branchSkipped = false
                 var actionRecords = mutableListOf<ActionExecutionRecord>()
                 try {
                     withContext(Dispatchers.IO) {
                         var templateContext = EventTemplateContext.forRule(eventContext, candidate)
                         actionRecords = mutableListOf()
-                        val actions = rule.effectiveActions
-                        val delays = rule.effectiveActionDelays
+                        val branch = rule.flow?.branch
+                        val branchResult = if (branch != null) RuleEvaluator.evaluateFlowBranch(branch, getLiveSystemState()) else true
+                        val actions = when (branchResult) {
+                            true -> rule.effectiveActions
+                            false -> rule.flow?.elseActions.orEmpty()
+                            null -> emptyList()
+                        }
+                        val delays = if (branchResult == true) rule.effectiveActionDelays else emptyList()
+                        branchSkipped = branchResult == false && actions.isEmpty()
+                        noActionReason = if (branchResult == null) "Branch state unavailable" else if (actions.isEmpty()) "Selected branch has no actions" else null
                         var currentAction: com.flowpilot.app.data.model.ActionType? = null
 
                         try {
@@ -1164,7 +1236,7 @@ class AutomationEngine(
                                             if (action != com.flowpilot.app.data.model.ActionType.EXECUTE_JSON_COMMAND) {
                                                 return dispatcher.executeAsync(action, parameters)
                                             }
-                                            val outcome = com.flowpilot.app.actions.JsonCommandExecution.execute(parameters.jsonCommandSource, parameters.jsonCommandToken) { nestedAction, nestedParameters ->
+                                            val outcome = com.flowpilot.app.actions.JsonCommandExecution.execute(parameters.jsonCommandSource, parameters.jsonCommandToken, { rule -> repository.importAutomations(listOf(rule), com.flowpilot.app.data.backup.ImportStrategy.MERGE) }) { nestedAction, nestedParameters ->
                                                 dispatcher.executeAsync(
                                                     nestedAction,
                                                     nestedParameters.copy(
@@ -1238,7 +1310,7 @@ class AutomationEngine(
                     throw ce
                 } finally {
                     withContext(NonCancellable) {
-                        repository.appendHistory(
+                        if (!branchSkipped) repository.appendHistory(
                             ExecutionHistoryEntry.create(
                                 ruleId = rule.id,
                                 ruleName = rule.normalizedName,
@@ -1253,7 +1325,7 @@ class AutomationEngine(
                                         ActionExecutionRecord.create(
                                             actionType = rule.effectiveActions.first(),
                                             success = false,
-                                            message = if (cancelled) "Execution cancelled" else "Execution failed before dispatch",
+                                            message = if (cancelled) "Execution cancelled" else noActionReason ?: "Execution failed before dispatch",
                                             resultCode = if (cancelled) {
                                                 com.flowpilot.app.actions.ActionResultCode.EXECUTION_CANCELLED
                                             } else null,
