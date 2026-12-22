@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import com.flowpilot.app.MainActivity
 import com.flowpilot.app.data.model.Automation
 import com.flowpilot.app.data.model.TriggerDefinition
 import com.flowpilot.app.data.model.TriggerEvent
@@ -18,13 +19,17 @@ import java.time.ZoneId
 /**
  * Wakes the device for the next TIME_SCHEDULE occurrence. The engine's 500 ms coroutine loop
  * cannot run while the CPU sleeps (screen off / Doze), so a single AlarmManager alarm is kept
- * armed for the earliest upcoming fixed-time or interval occurrence. When it fires,
- * [ScheduleAlarmReceiver] wakes the CPU long enough for the engine loop to claim and run it.
+ * armed for the earliest upcoming fixed-time or interval occurrence. When exact alarms are
+ * allowed, [AlarmManager.setAlarmClock] is used so Doze and OEM battery managers do not defer
+ * the wakeup. [ScheduleAlarmReceiver] passes the scheduled target timestamp to the engine so
+ * cold starts and delayed wakeups do not drop the due minute.
  */
 object ScheduleAlarmScheduler {
     private const val TAG = "ScheduleAlarm"
     const val ACTION_FIRE = "com.flowpilot.app.action.SCHEDULE_ALARM"
+    const val EXTRA_SCHEDULED_AT_MS = "com.flowpilot.app.extra.SCHEDULED_AT_MS"
     private const val REQUEST_CODE = 7001
+    private const val SHOW_REQUEST_CODE = 7002
     // Fire just after the boundary so ScheduleWindow's minute truncation always sees the new minute.
     private const val BOUNDARY_PAD_MS = 1_000L
 
@@ -65,19 +70,20 @@ object ScheduleAlarmScheduler {
     }
 
     /** Arms (or clears) the alarm for the current rule set. Safe to call as often as needed. */
-    fun reschedule(context: Context, rules: List<Automation>) {
+    fun reschedule(context: Context, rules: List<Automation>, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()) {
         val app = context.applicationContext
         val am = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val next = nextOccurrence(rules, Instant.now(), ZoneId.systemDefault())
+        val next = nextOccurrence(rules, now, zone)
         if (next == null) {
             cancel(app)
             return
         }
-        val triggerAt = next.toEpochMilli() + BOUNDARY_PAD_MS
-        val pi = pendingIntent(app)
+        val scheduledAtMs = next.toEpochMilli()
+        val triggerAt = scheduledAtMs + BOUNDARY_PAD_MS
+        val pi = pendingIntent(app, scheduledAtMs)
         try {
             if (canScheduleExact(am)) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
+                am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, showPendingIntent(app)), pi)
             } else {
                 // Exact alarm access not granted: still wakes the device, but the system may delay it.
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, pi)
@@ -109,11 +115,24 @@ object ScheduleAlarmScheduler {
     private fun canScheduleExact(am: AlarmManager): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
 
-    private fun pendingIntent(context: Context): PendingIntent =
-        PendingIntent.getBroadcast(
+    private fun showPendingIntent(context: Context): PendingIntent =
+        PendingIntent.getActivity(
             context,
-            REQUEST_CODE,
-            Intent(context, ScheduleAlarmReceiver::class.java).setAction(ACTION_FIRE),
+            SHOW_REQUEST_CODE,
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+
+    private fun pendingIntent(context: Context, scheduledAtMs: Long? = null): PendingIntent {
+        val intent = Intent(context, ScheduleAlarmReceiver::class.java).setAction(ACTION_FIRE)
+        if (scheduledAtMs != null) {
+            intent.putExtra(EXTRA_SCHEDULED_AT_MS, scheduledAtMs)
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
 }

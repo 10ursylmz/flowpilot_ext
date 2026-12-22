@@ -5,6 +5,7 @@ All notable FlowPilot changes are documented here.
 ## [Unreleased]
 
 - Add flow options for waiting, conditional branches, sustained hotspot/flashlight states and pending flow cancellation.
+- Fix scheduled automations failing to fire while the screen is off: pass each alarm's target timestamp through `ScheduleAlarmReceiver` so cold service restarts and Doze-delayed wakeups (up to 60 minutes) claim their due minute instead of discarding it as startup replay, use `AlarmManager.setAlarmClock` when exact alarms are allowed, wake an already-running engine directly without an extra background `startForegroundService` call, run a bounded one-shot fallback if the OS blocks background service start, re-arm alarms on reboot in `BootReceiver`, and surface the Android 12+ "Alarms & reminders" permission card in Permissions. Not yet verified on a physical device.
 
 
 ## [2.5.0] - 2026-12-20

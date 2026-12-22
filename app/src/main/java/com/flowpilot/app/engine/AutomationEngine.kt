@@ -397,7 +397,12 @@ class AutomationEngine(
     private var state: ForegroundState = ForegroundState()
     private val scheduleWindow = ScheduleWindow()
     private val intervalScheduleWindow = IntervalScheduleWindow()
+    private val scheduleWakeSignal = Channel<Unit>(capacity = Channel.CONFLATED)
     private val triggerDeduplicator = TriggerExecutionDeduplicator()
+
+    internal fun notifyScheduleAlarm() {
+        scheduleWakeSignal.trySend(Unit)
+    }
 
     @Synchronized
     fun start() {
@@ -426,8 +431,10 @@ class AutomationEngine(
     }
 
     private suspend fun runLoop() = coroutineScope {
-        scheduleWindow.advance(LocalDateTime.now())
-        intervalScheduleWindow.reset(java.time.Instant.now(), java.time.ZoneId.systemDefault())
+        if (!ScheduleAlarmHandoff.hasPending()) {
+            scheduleWindow.advance(LocalDateTime.now())
+            intervalScheduleWindow.reset(java.time.Instant.now(), java.time.ZoneId.systemDefault())
+        }
         tracker.reset()
         state = ForegroundState()
         reconcileListeners(repository.automations.first())
@@ -494,7 +501,9 @@ class AutomationEngine(
                         onFailure = ::handlePollFailure,
                     )
                 }
-                delay(POLL_INTERVAL_MS)
+                withTimeoutOrNull(POLL_INTERVAL_MS) {
+                    scheduleWakeSignal.receive()
+                }
             }
         } finally {
             executionScope = null
@@ -656,25 +665,70 @@ class AutomationEngine(
         }
     }
 
-    private suspend fun pollSchedules(liveState: LiveSystemState) {
-        val intervalRules = repository.automations.first().triggerViews().filter {
+    /**
+     * Bounded one-shot schedule evaluation used only when [ScheduleAlarmReceiver] cannot start
+     * [AutomationService] from the background (e.g., OEM or Android 12+ FGS restriction).
+     */
+    internal suspend fun executeScheduledAlarmFallback(
+        authorization: EventExecutionAuthorization.Token,
+    ) {
+        val rules = repository.automations.first()
+        reconcileListeners(rules)
+        try {
+            val liveState = getLiveSystemState()
+            pollSchedules(liveState, eventAuthorization = authorization)
+        } finally {
+            stopTrackers(teardownGeofences = false)
+        }
+    }
+
+    private suspend fun pollSchedules(
+        liveState: LiveSystemState,
+        eventAuthorization: EventExecutionAuthorization.Token? = null,
+    ) {
+        val rules = repository.automations.first()
+        val zone = java.time.ZoneId.systemDefault()
+        val nowInstant = java.time.Instant.now()
+        val nowLocal = LocalDateTime.ofInstant(nowInstant, zone)
+        val pendingAlarms = ScheduleAlarmHandoff.drainAll()
+
+        val intervalRules = rules.triggerViews().filter {
             it.enabled && it.triggerEvent == TriggerEvent.TIME_SCHEDULE && it.intervalMinutes != null
         }
-        val now = java.time.Instant.now()
-        val occurrences = intervalScheduleWindow.advance(now, java.time.ZoneId.systemDefault(), intervalRules.map {
-            com.flowpilot.app.data.model.TriggerDefinition.Schedule(it.scheduledMinute, it.scheduledDays, it.intervalMinutes, it.windowStartMinute, it.windowEndMinute)
-        })
+        val intervalConfigs = intervalRules.map {
+            com.flowpilot.app.data.model.TriggerDefinition.Schedule(
+                it.scheduledMinute, it.scheduledDays, it.intervalMinutes, it.windowStartMinute, it.windowEndMinute,
+            )
+        }
+        val occurrences = if (pendingAlarms.isNotEmpty()) {
+            val earliestScheduled = java.time.Instant.ofEpochMilli(pendingAlarms.min())
+            intervalScheduleWindow.claimAlarm(earliestScheduled, nowInstant, zone, intervalConfigs)
+        } else {
+            intervalScheduleWindow.advance(nowInstant, zone, intervalConfigs)
+        }
         for ((index, occurrence) in occurrences) {
             val rule = intervalRules[index]
-            if (!rule.isCoolingDown(now.toEpochMilli()) && RuleEvaluator.matchesRuleConditions(rule, liveState, now.toEpochMilli())) {
-                executeAll(listOf(rule), liveState = liveState, eventContext = EventTemplateContext.live(liveState), eventId = occurrence.toString())
+            if (!rule.isCoolingDown(nowInstant.toEpochMilli()) && RuleEvaluator.matchesRuleConditions(rule, liveState, nowInstant.toEpochMilli())) {
+                executeAll(
+                    listOf(rule),
+                    liveState = liveState,
+                    eventContext = EventTemplateContext.live(liveState),
+                    eventAuthorization = eventAuthorization,
+                    eventId = occurrence.toString(),
+                )
             }
         }
-        if (!TriggerListenerDemand.from(repository.automations.first()).needs(TriggerEvent.TIME_SCHEDULE)) {
-            scheduleWindow.advance(LocalDateTime.now())
+        if (!TriggerListenerDemand.from(rules).needs(TriggerEvent.TIME_SCHEDULE)) {
+            scheduleWindow.advance(nowLocal, zone)
             return
         }
-        for (minute in scheduleWindow.advance(LocalDateTime.now())) {
+        val minutes = if (pendingAlarms.isNotEmpty()) {
+            val earliestScheduled = LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(pendingAlarms.min()), zone)
+            scheduleWindow.claimAlarm(earliestScheduled, nowLocal, zone)
+        } else {
+            scheduleWindow.advance(nowLocal, zone)
+        }
+        for (minute in minutes) {
             currentCoroutineContext().ensureActive()
             val matches = ScheduleEvaluator.matchingRules(repository.automations.first(), minute, liveState)
             if (matches.isNotEmpty()) {
@@ -682,6 +736,7 @@ class AutomationEngine(
                     matches,
                     liveState = liveState,
                     eventContext = EventTemplateContext.live(liveState),
+                    eventAuthorization = eventAuthorization,
                     eventId = minute.toString(),
                 )
             }

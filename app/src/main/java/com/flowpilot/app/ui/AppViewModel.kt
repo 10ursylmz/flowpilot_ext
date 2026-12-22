@@ -132,6 +132,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val hasNfcHardware = MutableStateFlow(false)
     val isNfcEnabled = MutableStateFlow(false)
     val ignoresBatteryOptimizations = MutableStateFlow(false)
+    val canScheduleExactAlarms = MutableStateFlow(true)
     val shizukuState = MutableStateFlow(ShizukuState.NOT_INSTALLED)
     val engineRunning = AutomationService.running
     val engineFailure = AutomationService.failure
@@ -422,6 +423,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         hasNfcHardware.value = c.hasNfcHardware()
         isNfcEnabled.value = c.isNfcEnabled()
         ignoresBatteryOptimizations.value = c.isIgnoringBatteryOptimizations()
+        canScheduleExactAlarms.value = c.canScheduleExactAlarms()
 
         viewModelScope.launch { AutomationService.reconcileEnabled(app) }
 
